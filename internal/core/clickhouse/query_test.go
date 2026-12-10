@@ -45,13 +45,47 @@ func TestConditionConstructors(t *testing.T) {
 	})
 
 	t.Run("Gte", func(t *testing.T) {
-		ts := time.Unix(0, 0)
-		sql, args := build(t, chq.NewQuery().Select("1").From("e").Where(chq.Gte("occur_time", ts)))
-		if want := "SELECT 1\nFROM e\nWHERE occur_time >= ?"; sql != want {
+		sql, args := build(t, chq.NewQuery().Select("1").From("e").Where(chq.Gte("x", 1)))
+		if want := "SELECT 1\nFROM e\nWHERE x >= ?"; sql != want {
 			t.Errorf("sql: got %q want %q", sql, want)
 		}
-		if diff := cmp.Diff([]any{ts}, args); diff != "" {
+		if diff := cmp.Diff([]any{1}, args); diff != "" {
 			t.Errorf("args: %s", diff)
+		}
+	})
+
+	// The driver formats a time.Time as whole seconds, so a time binds as epoch
+	// milliseconds, rounded where it is finer to keep the comparison's meaning.
+	t.Run("a time binds as milliseconds", func(t *testing.T) {
+		const at = "fromUnixTimestamp64Milli(toInt64(?), 'UTC')"
+		ms := time.Date(2024, 1, 1, 0, 0, 1, 500_000_000, time.UTC)
+		sub := ms.Add(400 * time.Microsecond)
+		ist := time.FixedZone("IST", 5*3600+1800)
+		cases := []struct {
+			name string
+			cond chq.Condition
+			sql  string
+			arg  int64
+		}{
+			{"Gte", chq.Gte("occur_time", ms), "occur_time >= " + at, 1704067201500},
+			{"Gt", chq.Gt("occur_time", ms), "occur_time > " + at, 1704067201500},
+			{"Lte", chq.Lte("occur_time", ms), "occur_time <= " + at, 1704067201500},
+			{"Lt", chq.Lt("occur_time", ms), "occur_time < " + at, 1704067201500},
+			{"Gte rounds up", chq.Gte("occur_time", sub), "occur_time >= " + at, 1704067201501},
+			{"Gt rounds down", chq.Gt("occur_time", sub), "occur_time > " + at, 1704067201500},
+			{"Lte rounds down", chq.Lte("occur_time", sub), "occur_time <= " + at, 1704067201500},
+			{"Lt rounds up", chq.Lt("occur_time", sub), "occur_time < " + at, 1704067201501},
+			{"any zone", chq.Gte("occur_time", ms.In(ist)), "occur_time >= " + at, 1704067201500},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				if got := c.cond.SQL(); got != c.sql {
+					t.Errorf("sql: got %q want %q", got, c.sql)
+				}
+				if diff := cmp.Diff([]any{c.arg}, c.cond.Args()); diff != "" {
+					t.Errorf("args: %s", diff)
+				}
+			})
 		}
 	})
 
@@ -342,6 +376,37 @@ func TestCTE(t *testing.T) {
 		}
 	})
 
+	t.Run("UNION ALL CTE", func(t *testing.T) {
+		a := chq.NewQuery().Select("x").From("t1").Where(chq.Eq("p", "a"))
+		b := chq.NewQuery().Select("x").From("t2").Where(chq.Eq("p", "b"))
+		sql, args, err := chq.NewQuery().
+			Select("sum(x)").
+			From("both").
+			Where(chq.Eq("p", "main")).
+			WithUnion("both", chq.UnionAll(a, b)).
+			Build()
+		if err != nil {
+			t.Fatalf("Build() error: %v", err)
+		}
+		want := "WITH both AS (\nSELECT x\nFROM t1\nWHERE p = ?\nUNION ALL\nSELECT x\nFROM t2\nWHERE p = ?\n)\nSELECT sum(x)\nFROM both\nWHERE p = ?"
+		if sql != want {
+			t.Errorf("SQL:\n%s\nwant:\n%s", sql, want)
+		}
+		if diff := cmp.Diff([]any{"a", "b", "main"}, args); diff != "" {
+			t.Errorf("args order mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("UNION ALL CTE refuses SETTINGS", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("want a panic for SETTINGS on a CTE")
+			}
+		}()
+		u := chq.UnionAll(chq.NewQuery().Select("1").From("t")).WithQueryCache(60)
+		_, _, _ = chq.NewQuery().Select("1").From("u").WithUnion("u", u).Build()
+	})
+
 	t.Run("CTE sub-query error propagates", func(t *testing.T) {
 		badCTE := chq.NewQuery().From("events") // missing SELECT
 		if _, _, err := chq.NewQuery().
@@ -464,7 +529,7 @@ func TestSettingsHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("repeated WithQueryCache calls dedup by key — last TTL wins", func(t *testing.T) {
+	t.Run("repeated WithQueryCache calls dedup by key: last TTL wins", func(t *testing.T) {
 		sql, _ := build(t,
 			chq.NewQuery().
 				Select("1").
@@ -659,7 +724,7 @@ func TestUnionAllSettingsHelpers(t *testing.T) {
 		chq.UnionAll(q1, q2).WithQueryCache(-1)
 	})
 
-	t.Run("repeated WithQueryCache calls dedup by key — last TTL wins", func(t *testing.T) {
+	t.Run("repeated WithQueryCache calls dedup by key: last TTL wins", func(t *testing.T) {
 		sql, _, err := chq.UnionAll(q1, q2).
 			WithQueryCache(60).
 			WithQueryCache(120).
@@ -681,7 +746,7 @@ func TestUnionAllSettingsHelpers(t *testing.T) {
 // ClickHouse only accepts SETTINGS at the top level of a SELECT/UNION; emitting SETTINGS
 // inside a CTE body or a UNION branch would produce SQL the server rejects. Since
 // `analyticsCacheTTL` is package-private and only applied to outer queries, this guard
-// is unreachable except via a programmer error — panic surfaces it on the first run.
+// is unreachable except via a programmer error; a panic surfaces it on the first run.
 func TestSettingsBuildGuards(t *testing.T) {
 	expectPanic := func(t *testing.T, want string, fn func()) {
 		t.Helper()
@@ -761,15 +826,15 @@ func TestComplexQueries(t *testing.T) {
 		wantSQL := "SELECT toStartOfDay(occur_time) AS t,\ntoFloat64(count(*)) AS value\n" +
 			"FROM events\n" +
 			"WHERE project_id = ?\n" +
-			"AND occur_time >= ?\n" +
-			"AND occur_time < ?\n" +
+			"AND occur_time >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')\n" +
+			"AND occur_time < fromUnixTimestamp64Milli(toInt64(?), 'UTC')\n" +
 			"AND kind = ?\n" +
 			"GROUP BY t\n" +
 			"ORDER BY t ASC"
 		if sql != wantSQL {
 			t.Errorf("sql:\ngot  %q\nwant %q", sql, wantSQL)
 		}
-		if diff := cmp.Diff([]any{"proj-abc", from, to, "page_view"}, args); diff != "" {
+		if diff := cmp.Diff([]any{"proj-abc", from.UnixMilli(), to.UnixMilli(), "page_view"}, args); diff != "" {
 			t.Errorf("args: %s", diff)
 		}
 	})
@@ -798,7 +863,7 @@ func TestComplexQueries(t *testing.T) {
 			t.Fatalf("Build() error: %v", err)
 		}
 
-		wantArgs := []any{"proj-x", from, to, "purchase", "user-123", pageSize}
+		wantArgs := []any{"proj-x", from.UnixMilli(), to.UnixMilli(), "purchase", "user-123", pageSize}
 		if diff := cmp.Diff(wantArgs, args); diff != "" {
 			t.Errorf("args: %s", diff)
 		}
