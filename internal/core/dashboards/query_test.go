@@ -3,11 +3,15 @@ package dashboards
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/redis/go-redis/v9"
 
 	coreinsights "github.com/pug-sh/pug/internal/core/insights"
 	commonv1 "github.com/pug-sh/pug/internal/gen/proto/common/v1"
@@ -28,6 +32,12 @@ type errQueryConn struct {
 
 func (c errQueryConn) Query(_ context.Context, _ string, _ ...any) (driver.Rows, error) {
 	return nil, c.queryErr
+}
+
+// insightsOver is an insights service whose queries go to conn. Its Redis isn't there: a
+// render without MaxAge never calls it.
+func insightsOver(conn driver.Conn) *coreinsights.Service {
+	return coreinsights.NewService(coreinsights.NewExecutor(conn), redis.NewClient(&redis.Options{}))
 }
 
 // scalarConn is a driver.Conn whose Query returns a single-row result carrying a
@@ -67,6 +77,23 @@ func (r *scalarRows) Scan(dest ...any) error {
 
 func (r *scalarRows) Err() error   { return nil }
 func (r *scalarRows) Close() error { return nil }
+
+// recordingConn is a driver.Conn that keeps each query it is sent and answers it
+// with one scalar row.
+type recordingConn struct {
+	driver.Conn
+	sent []sentQuery
+}
+
+type sentQuery struct {
+	sql  string
+	args []any
+}
+
+func (c *recordingConn) Query(_ context.Context, sql string, args ...any) (driver.Rows, error) {
+	c.sent = append(c.sent, sentQuery{sql: sql, args: args})
+	return &scalarRows{value: 1}, nil
+}
 
 type userFlowConn struct {
 	driver.Conn
@@ -322,8 +349,8 @@ func TestRenderDashboard_PreservesOrderAndIncludesMarkdown(t *testing.T) {
 		},
 	}
 
-	// nil executor is safe: insight tiles have empty InsightQuery, so each fails
-	// before reaching ExecuteQuery.
+	// A nil service is safe: insight tiles have empty InsightQuery, so each fails
+	// before its query would run.
 	rendered, err := RenderDashboard(context.Background(), nil, dashboard, DashboardQueryOverrides{})
 	if err != nil {
 		t.Fatalf("RenderDashboard returned error: %v", err)
@@ -374,8 +401,8 @@ func TestRenderDashboard_PerTileRangeCapErrorIsolation(t *testing.T) {
 		},
 	}
 
-	// nil executor is safe: the insight tile fails at protovalidate (range cap)
-	// before ExecuteQuery is reached.
+	// A nil service is safe: the insight tile fails at protovalidate (range cap)
+	// before its query would run.
 	rendered, err := RenderDashboard(context.Background(), nil, dashboard, DashboardQueryOverrides{})
 	if err != nil {
 		t.Fatalf("RenderDashboard returned error: %v", err)
@@ -420,9 +447,9 @@ func TestRenderDashboard_PropagatesContextCancellation(t *testing.T) {
 			{ID: "insight", Kind: int16(TileKindInsight), InsightQuery: queryJSON},
 		},
 	}
-	executor := coreinsights.NewExecutor(errQueryConn{queryErr: context.Canceled})
+	insights := insightsOver(errQueryConn{queryErr: context.Canceled})
 
-	_, err = RenderDashboard(context.Background(), executor, dashboard, DashboardQueryOverrides{})
+	_, err = RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("RenderDashboard error = %v, want context.Canceled propagated (not masked as a per-tile failure)", err)
 	}
@@ -445,9 +472,9 @@ func TestRenderDashboard_PropagatesDeadlineExceeded(t *testing.T) {
 		Dashboard: dbread.Dashboard{ProjectID: "proj", DefaultTimeRange: "TIME_RANGE_PRESET_LAST_7_DAYS", DefaultGranularity: "GRANULARITY_DAY"},
 		Tiles:     []dbread.DashboardTile{{ID: "insight", Kind: int16(TileKindInsight), InsightQuery: queryJSON}},
 	}
-	executor := coreinsights.NewExecutor(errQueryConn{queryErr: context.DeadlineExceeded})
+	insights := insightsOver(errQueryConn{queryErr: context.DeadlineExceeded})
 
-	_, err = RenderDashboard(context.Background(), executor, dashboard, DashboardQueryOverrides{})
+	_, err = RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("RenderDashboard error = %v, want context.DeadlineExceeded propagated", err)
 	}
@@ -490,9 +517,9 @@ func TestRenderDashboard_MixedOutcomes(t *testing.T) {
 			{ID: "ok", Kind: int16(TileKindInsight), InsightQuery: okJSON},
 		},
 	}
-	executor := coreinsights.NewExecutor(scalarConn{value: 7})
+	insights := insightsOver(scalarConn{value: 7})
 
-	rendered, err := RenderDashboard(context.Background(), executor, dashboard, DashboardQueryOverrides{})
+	rendered, err := RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
 	if err != nil {
 		t.Fatalf("RenderDashboard returned error: %v", err)
 	}
@@ -523,7 +550,7 @@ func TestRenderDashboard_AllMarkdownNoExecutorNeeded(t *testing.T) {
 			{ID: "b", Kind: int16(TileKindMarkdown)},
 		},
 	}
-	// nil executor is safe: no insight tile reaches ExecuteQuery.
+	// A nil service is safe: no insight tile runs a query.
 	rendered, err := RenderDashboard(context.Background(), nil, dashboard, DashboardQueryOverrides{})
 	if err != nil {
 		t.Fatalf("RenderDashboard returned error: %v", err)
@@ -572,9 +599,9 @@ func TestRenderDashboard_PartialSuccessIsolatesFailure(t *testing.T) {
 			{ID: "ok", Kind: int16(TileKindInsight), InsightQuery: queryJSON},
 		},
 	}
-	executor := coreinsights.NewExecutor(scalarConn{value: 42})
+	insights := insightsOver(scalarConn{value: 42})
 
-	rendered, err := RenderDashboard(context.Background(), executor, dashboard, DashboardQueryOverrides{})
+	rendered, err := RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
 	if err != nil {
 		t.Fatalf("RenderDashboard returned error: %v", err)
 	}
@@ -606,12 +633,12 @@ func TestRenderDashboard_UserFlowTile(t *testing.T) {
 			{ID: "uf", Kind: int16(TileKindInsight), InsightQuery: queryJSON},
 		},
 	}
-	executor := coreinsights.NewExecutor(userFlowConn{rows: [][4]any{
+	insights := insightsOver(userFlowConn{rows: [][4]any{
 		{int32(0), "login", "dashboard", int64(2)},
 		{int32(0), "login", "logout", int64(1)},
 	}})
 
-	rendered, err := RenderDashboard(context.Background(), executor, dashboard, DashboardQueryOverrides{})
+	rendered, err := RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
 	if err != nil {
 		t.Fatalf("RenderDashboard returned error: %v", err)
 	}
@@ -681,13 +708,13 @@ func TestRenderDashboard_MapTile(t *testing.T) {
 			{ID: "map", Kind: int16(TileKindInsight), InsightQuery: queryJSON},
 		},
 	}
-	executor := coreinsights.NewExecutor(topKConn{rows: [][3]any{
+	insights := insightsOver(topKConn{rows: [][3]any{
 		{"US", uint8(0), float64(4)},
 		{"", uint8(0), float64(3)},
 		{"GB", uint8(0), float64(2)},
 	}})
 
-	rendered, err := RenderDashboard(context.Background(), executor, dashboard, DashboardQueryOverrides{})
+	rendered, err := RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
 	if err != nil {
 		t.Fatalf("RenderDashboard returned error: %v", err)
 	}
@@ -702,4 +729,107 @@ func TestRenderDashboard_MapTile(t *testing.T) {
 	if rows[0].GetDimensionValue() != "US" || rows[1].GetDimensionValue() != "GB" {
 		t.Errorf("rows = %v", rows)
 	}
+}
+
+// sleepUntil moves a synctest bubble's clock, which starts at midnight UTC on
+// 2000-01-01, on to a later time that day.
+func sleepUntil(hour, minute, second int) {
+	time.Sleep(time.Until(time.Date(2000, 1, 1, hour, minute, second, 0, time.UTC)))
+}
+
+// pageViewQuery renders a board whose one tile counts page views matching filters
+// by day, and returns the query that tile sent.
+func pageViewQuery(t *testing.T, overrides DashboardQueryOverrides, filters ...*commonv1.PropertyFilter) sentQuery {
+	t.Helper()
+	spec := insightsv1.InsightQuerySpec_builder{
+		InsightType: insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION.Enum(),
+		Events: []*insightsv1.EventQuery{
+			insightsv1.EventQuery_builder{Event: commonv1.EventFilter_builder{Kind: proto.String("page_view"), Filters: filters}.Build(), Aggregation: insightsv1.AggregationType_AGGREGATION_TYPE_TOTAL.Enum()}.Build(),
+		},
+	}.Build()
+	queryJSON, err := SpecMessageToMap(spec)
+	if err != nil {
+		t.Fatalf("SpecMessageToMap: %v", err)
+	}
+	dashboard := DashboardWithTiles{
+		Dashboard: dbread.Dashboard{ProjectID: "proj", DefaultTimeRange: "TIME_RANGE_PRESET_LAST_7_DAYS", DefaultGranularity: "GRANULARITY_DAY"},
+		Tiles:     []dbread.DashboardTile{{ID: "page-views", Kind: int16(TileKindInsight), InsightQuery: queryJSON}},
+	}
+	conn := &recordingConn{}
+	// Closed before the synctest bubble ends, which fails on the goroutines go-redis starts.
+	rdb := redis.NewClient(&redis.Options{})
+	defer rdb.Close()
+	insights := coreinsights.NewService(coreinsights.NewExecutor(conn), rdb)
+	rendered, err := RenderDashboard(context.Background(), insights, dashboard, overrides)
+	if err != nil {
+		t.Fatalf("RenderDashboard: %v", err)
+	}
+	if msg := rendered.Tiles[0].ErrorMessage; msg != "" {
+		t.Fatalf("tile error: %s", msg)
+	}
+	if len(conn.sent) != 1 {
+		t.Fatalf("tile sent %d queries, want 1", len(conn.sent))
+	}
+	return conn.sent[0]
+}
+
+// ClickHouse's query cache answers only a repeat of the same query, so views within
+// a minute share an answer only if their tiles send the same one.
+func TestRenderDashboard_ViewsWithinAMinuteSendTheSameQuery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// No rollup serves a filter, so the tile reads raw events.
+		filter := commonv1.PropertyFilter_builder{
+			Property: proto.String("$browser"),
+			Operator: commonv1.FilterOperator_FILTER_OPERATOR_EQUALS.Enum(),
+			Value:    proto.String("Chrome"),
+		}.Build()
+
+		sleepUntil(12, 34, 5)
+		first := pageViewQuery(t, DashboardQueryOverrides{}, filter)
+		if !strings.Contains(first.sql, "FROM events") {
+			t.Fatalf("tile doesn't read raw events: %s", first.sql)
+		}
+
+		sleepUntil(12, 34, 55)
+		if again := pageViewQuery(t, DashboardQueryOverrides{}, filter); !reflect.DeepEqual(again, first) {
+			t.Errorf("view at 12:34:55 sent %v, want what the one at 12:34:05 sent: %v", again, first)
+		}
+
+		sleepUntil(12, 35, 0)
+		if next := pageViewQuery(t, DashboardQueryOverrides{}, filter); reflect.DeepEqual(next, first) {
+			t.Error("view at 12:35:00 sent the query of 12:34, want a window that has moved on")
+		}
+	})
+}
+
+// The daily rollup holds whole days, so it serves a window ending mid-day only when
+// that end isn't before the clock ExecuteQuery is given.
+func TestRenderDashboard_DefaultWindowReadsTheDailyRollup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(12, 34, 50)
+		if got := pageViewQuery(t, DashboardQueryOverrides{}); !strings.Contains(got.sql, "FROM dashboard_event_rollup_daily") {
+			t.Errorf("unfiltered day tile doesn't read the daily rollup: %s", got.sql)
+		}
+	})
+}
+
+// A picked range keeps its own ends, and the exact clock: one that ended 20 seconds
+// ago is past, so the daily rollup, whose last day runs on, must not serve it.
+func TestRenderDashboard_PickedRangeIsUnchanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(12, 34, 50)
+		from := time.Date(1999, 12, 30, 0, 0, 0, 0, time.UTC)
+		to := time.Now().Add(-20*time.Second - 250*time.Millisecond)
+		got := pageViewQuery(t, DashboardQueryOverrides{
+			TimeRange: commonv1.TimeRange_builder{From: timestamppb.New(from), To: timestamppb.New(to)}.Build(),
+		})
+		if !strings.Contains(got.sql, "FROM events") {
+			t.Errorf("a range that has ended doesn't read raw events: %s", got.sql)
+		}
+		for _, want := range []time.Time{from, to} {
+			if !slices.Contains(got.args, any(want.UnixMilli())) {
+				t.Errorf("args %v don't hold the picked %s (%d ms)", got.args, want.UTC(), want.UnixMilli())
+			}
+		}
+	})
 }

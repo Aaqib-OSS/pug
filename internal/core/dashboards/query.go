@@ -8,8 +8,10 @@ import (
 
 	"buf.build/go/protovalidate"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	coreinsights "github.com/pug-sh/pug/internal/core/insights"
+	"github.com/pug-sh/pug/internal/core/insights/tilecache"
 	"github.com/pug-sh/pug/internal/deps/telemetry"
 	commonv1 "github.com/pug-sh/pug/internal/gen/proto/common/v1"
 	insightsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1"
@@ -34,6 +36,10 @@ type DashboardQueryOverrides struct {
 	// client request field), which was validated at write time (Coerce on create,
 	// Validate on UpdateMeta); the insights executor re-validates it per tile before use.
 	Timezone string
+	// MaxAge is how old a tile's answer may be, as in QueryRequest; nil runs every tile. Only
+	// a public link sends one, always, and anyone can reload that, so an answer that isn't old
+	// yet is used whatever it says.
+	MaxAge *durationpb.Duration
 }
 
 // RenderedTile is a tile plus, for insight tiles, its query outcome.
@@ -67,12 +73,24 @@ type RenderedDashboard struct {
 // tiles).
 func RenderDashboard(
 	ctx context.Context,
-	executor *coreinsights.Executor,
+	insights *coreinsights.Service,
 	dashboard DashboardWithTiles,
 	overrides DashboardQueryOverrides,
 ) (RenderedDashboard, error) {
 	now := time.Now()
+	if overrides.TimeRange == nil {
+		// The default window ends at the start of the minute: ClickHouse's query cache
+		// answers only a repeat of the same query, so views within the minute share one
+		// answer. The tiles get the same now, because the daily rollup serves a live
+		// window only if its end isn't before now. A picked range keeps the exact clock,
+		// or one that ended within the minute would pass for live.
+		now = now.Truncate(time.Minute)
+	}
 	timeRange, granularity := resolveEffectiveWindow(ctx, dashboard.Dashboard, overrides, now)
+	maxAge := overrides.MaxAge
+	if maxAge != nil {
+		maxAge = durationpb.New(max(maxAge.AsDuration(), tilecache.OldAfter(granularity)))
+	}
 
 	rendered := make([]RenderedTile, len(dashboard.Tiles))
 	group, groupCtx := errgroup.WithContext(ctx)
@@ -84,7 +102,7 @@ func RenderDashboard(
 			continue // markdown: structure only, no outcome
 		}
 		group.Go(func() error {
-			result, errMsg, err := renderInsightTile(groupCtx, executor, dashboard.Dashboard.ProjectID, tile, timeRange, granularity, overrides.Timezone, now)
+			result, errMsg, err := renderInsightTile(groupCtx, insights, dashboard.Dashboard.ProjectID, tile, timeRange, granularity, overrides.Timezone, maxAge, now)
 			if err != nil {
 				return err // context cancellation/deadline: cancel siblings, surface via Wait
 			}
@@ -138,12 +156,13 @@ func resolveEffectiveWindow(ctx context.Context, dash dbread.Dashboard, override
 // caller propagates instead of masking as a per-tile failure.
 func renderInsightTile(
 	ctx context.Context,
-	executor *coreinsights.Executor,
+	insights *coreinsights.Service,
 	projectID string,
 	tile dbread.DashboardTile,
 	timeRange *commonv1.TimeRange,
 	granularity insightsv1.Granularity,
 	timezone string,
+	maxAge *durationpb.Duration,
 	now time.Time,
 ) (*insightsv1.QueryResponse, string, error) {
 	if len(tile.InsightQuery) == 0 {
@@ -156,14 +175,15 @@ func renderInsightTile(
 		return nil, "invalid query parameters: " + err.Error(), nil
 	}
 
-	assembled := tileQuery(spec, timeRange, granularity, timezone)
+	assembled := TileQuery(spec, timeRange, granularity, timezone)
+	assembled.SetMaxAge(maxAge)
 	if err := protovalidate.Validate(assembled); err != nil {
 		slog.WarnContext(ctx, "dashboard tile query invalid",
 			slog.String("tile_id", tile.ID), slog.String("reason", err.Error()))
 		return nil, "invalid query parameters: " + err.Error(), nil
 	}
 
-	result, err := coreinsights.ExecuteQuery(ctx, executor, projectID, assembled, now)
+	result, err := insights.Query(ctx, projectID, assembled, now)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, "", err // request lifecycle, not a tile fault; propagate
@@ -174,7 +194,7 @@ func renderInsightTile(
 		return nil, "query failed", nil
 	}
 	if result == nil {
-		// ExecuteQuery returning (nil, nil) would violate the rendered_tile
+		// Query returning (nil, nil) would violate the rendered_tile
 		// "insight requires outcome" invariant (the response oneof is not
 		// validated outbound). Guard so a future regression can't emit an
 		// outcome-less insight tile.
@@ -183,8 +203,8 @@ func renderInsightTile(
 	return result, "", nil
 }
 
-// tileQuery is the request an insight tile runs as on its dashboard.
-func tileQuery(spec *insightsv1.InsightQuerySpec, timeRange *commonv1.TimeRange, granularity insightsv1.Granularity, timezone string) *insightsv1.QueryRequest {
+// TileQuery is the request an insight tile runs as on its dashboard.
+func TileQuery(spec *insightsv1.InsightQuerySpec, timeRange *commonv1.TimeRange, granularity insightsv1.Granularity, timezone string) *insightsv1.QueryRequest {
 	return insightsv1.QueryRequest_builder{
 		Spec:        spec,
 		TimeRange:   timeRange,
