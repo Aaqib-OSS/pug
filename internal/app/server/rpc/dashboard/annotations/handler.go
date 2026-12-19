@@ -14,6 +14,7 @@ import (
 	coreannotations "github.com/pug-sh/pug/internal/core/annotations"
 	commonannotationsv1 "github.com/pug-sh/pug/internal/gen/proto/common/annotations/v1"
 	annotationsv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1"
+	insightsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1"
 )
 
 type Server struct {
@@ -56,7 +57,7 @@ func (s *Server) Update(ctx context.Context, req *connect.Request[annotationsv1.
 	if err != nil {
 		return nil, err
 	}
-	note, err := s.service.Update(ctx, principal.Project.ID, req.Msg.GetId(), personNote(req.Msg), replaced(req.Msg))
+	note, err := s.service.Update(ctx, principal.Project.ID, req.Msg.GetId(), req.Msg.GetEtag(), personNote(req.Msg), replaced(req.Msg))
 	if err != nil {
 		return nil, annotationError(err)
 	}
@@ -67,19 +68,30 @@ func (s *Server) Update(ctx context.Context, req *connect.Request[annotationsv1.
 type noteRequest interface {
 	GetText() string
 	GetStartTime() *timestamppb.Timestamp
+	HasEndTime() bool
+	GetEndTime() *timestamppb.Timestamp
+	GetOngoing() bool
 	GetEmoji() string
 	GetCategory() commonannotationsv1.Category
 	GetUri() string
+	GetChartQuery() *insightsv1.InsightQuerySpec
 }
 
 func personNote(r noteRequest) coreannotations.PersonNote {
-	return coreannotations.PersonNote{
-		Text:     r.GetText(),
-		Start:    r.GetStartTime().AsTime(),
-		Emoji:    r.GetEmoji(),
-		Category: r.GetCategory(),
-		URI:      r.GetUri(),
+	n := coreannotations.PersonNote{
+		Text:       r.GetText(),
+		Start:      r.GetStartTime().AsTime(),
+		Ongoing:    r.GetOngoing(),
+		Emoji:      r.GetEmoji(),
+		Category:   r.GetCategory(),
+		URI:        r.GetUri(),
+		ChartQuery: r.GetChartQuery(),
 	}
+	// An unset end_time would read as 1970, not as no end.
+	if r.HasEndTime() {
+		n.End = r.GetEndTime().AsTime()
+	}
+	return n
 }
 
 // replaced names the fields an Update replaces, as AIP-134 has it: with no
@@ -87,23 +99,34 @@ func personNote(r noteRequest) coreannotations.PersonNote {
 // all of them for "*". Validation has refused any other path.
 func replaced(r *annotationsv1.UpdateRequest) coreannotations.Fields {
 	if !r.HasUpdateMask() {
-		return coreannotations.Fields{Text: r.HasText(), Start: r.HasStartTime(), Emoji: r.HasEmoji(), Category: r.HasCategory(), URI: r.HasUri()}
+		return coreannotations.Fields{
+			Text: r.HasText(), Start: r.HasStartTime(), End: r.HasEndTime(), Ongoing: r.HasOngoing(),
+			Emoji: r.HasEmoji(), Category: r.HasCategory(), URI: r.HasUri(), ChartQuery: r.HasChartQuery(),
+		}
 	}
 	var f coreannotations.Fields
 	for _, path := range r.GetUpdateMask().GetPaths() {
 		switch path {
 		case "*":
-			return coreannotations.Fields{Text: true, Start: true, Emoji: true, Category: true, URI: true}
+			return coreannotations.Fields{
+				Text: true, Start: true, End: true, Ongoing: true, Emoji: true, Category: true, URI: true, ChartQuery: true,
+			}
 		case "text":
 			f.Text = true
 		case "start_time":
 			f.Start = true
+		case "end_time":
+			f.End = true
+		case "ongoing":
+			f.Ongoing = true
 		case "emoji":
 			f.Emoji = true
 		case "category":
 			f.Category = true
 		case "uri":
 			f.URI = true
+		case "chart_query":
+			f.ChartQuery = true
 		}
 	}
 	return f
@@ -114,7 +137,7 @@ func (s *Server) Delete(ctx context.Context, req *connect.Request[annotationsv1.
 	if err != nil {
 		return nil, err
 	}
-	if err := s.service.Delete(ctx, principal.Project.ID, req.Msg.GetId()); err != nil {
+	if err := s.service.Delete(ctx, principal.Project.ID, req.Msg.GetId(), req.Msg.GetEtag()); err != nil {
 		return nil, annotationError(err)
 	}
 	return connect.NewResponse(&annotationsv1.DeleteResponse{}), nil
@@ -130,6 +153,14 @@ func annotationError(err error) error {
 		return apperr.FailedPrecondition(apperr.ReasonAnnotationNotEditable, "a burst note can be dismissed but not edited")
 	case errors.Is(err, coreannotations.ErrUnsupportedEmoji):
 		return apperr.Invalid(apperr.ReasonAnnotationEmojiUnsupported, "the emoji isn't one the dashboard can draw")
+	case errors.Is(err, coreannotations.ErrChanged):
+		return apperr.Aborted(apperr.ReasonAnnotationChanged, "the note changed since you read it; read it again")
+	case errors.Is(err, coreannotations.ErrInvalidRange):
+		return apperr.Invalid(apperr.ReasonAnnotationRangeInvalid,
+			"the note's range is invalid: its end must be 1 minute to 400 days after its start, and an ongoing note has no end")
+	case errors.Is(err, coreannotations.ErrInvalidChartQuery):
+		return apperr.Invalid(apperr.ReasonAnnotationChartQueryInvalid,
+			"the note's chart query holds a NUL character, which can't be stored; save the note without it")
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return rpc.ConnectCtxErr(err)
 	default:

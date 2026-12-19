@@ -12,7 +12,6 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/customers/v1/customersv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/dashboards/v1/dashboardsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/mcpgrants/v1/mcpgrantsv1connect"
-	"github.com/pug-sh/pug/internal/gen/proto/dashboard/orgemailproviders/v1/orgemailprovidersv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/orgs/v1/orgsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/projects/v1/projectsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/usage/v1/usagev1connect"
@@ -23,6 +22,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/profiles/v1/sdkprofilesv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/activity/v1/activityv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/dashboards/v1/shareddashboardsv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/shared/findings/v1/findingsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1/insightsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/profiles/v1/profilesv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/projects/v1/sharedprojectsv1connect"
@@ -48,7 +48,6 @@ var servedServices = []struct {
 	{annotationsv1connect.AnnotationsServiceName, reflect.TypeFor[annotationsv1connect.AnnotationsServiceHandler]()},
 	{audiencesv1connect.AudiencesServiceName, reflect.TypeFor[audiencesv1connect.AudiencesServiceHandler]()},
 	{dashboardsv1connect.DashboardsServiceName, reflect.TypeFor[dashboardsv1connect.DashboardsServiceHandler]()},
-	{orgemailprovidersv1connect.OrgEmailProvidersServiceName, reflect.TypeFor[orgemailprovidersv1connect.OrgEmailProvidersServiceHandler]()},
 	{customersv1connect.CustomersServiceName, reflect.TypeFor[customersv1connect.CustomersServiceHandler]()},
 	{mcpgrantsv1connect.MCPGrantsServiceName, reflect.TypeFor[mcpgrantsv1connect.MCPGrantsServiceHandler]()},
 	{usagev1connect.UsageServiceName, reflect.TypeFor[usagev1connect.UsageServiceHandler]()},
@@ -56,6 +55,7 @@ var servedServices = []struct {
 	{sharedprojectsv1connect.ProjectsServiceName, reflect.TypeFor[sharedprojectsv1connect.ProjectsServiceHandler]()},
 	{shareddashboardsv1connect.DashboardsServiceName, reflect.TypeFor[shareddashboardsv1connect.DashboardsServiceHandler]()},
 	{insightsv1connect.InsightsServiceName, reflect.TypeFor[insightsv1connect.InsightsServiceHandler]()},
+	{findingsv1connect.FindingsServiceName, reflect.TypeFor[findingsv1connect.FindingsServiceHandler]()},
 	{activityv1connect.ActivityServiceName, reflect.TypeFor[activityv1connect.ActivityServiceHandler]()},
 	{profilesv1connect.ProfilesServiceName, reflect.TypeFor[profilesv1connect.ProfilesServiceHandler]()},
 	{sdkprofilesv1connect.ProfilesSDKServiceName, reflect.TypeFor[sdkprofilesv1connect.ProfilesSDKServiceHandler]()},

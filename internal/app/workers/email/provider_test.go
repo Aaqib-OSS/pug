@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	coreemail "github.com/pug-sh/pug/internal/core/email"
 	"github.com/pug-sh/pug/internal/core/email/fallback"
 	resenddeps "github.com/pug-sh/pug/internal/deps/email/resend"
 	sesdeps "github.com/pug-sh/pug/internal/deps/email/ses"
@@ -49,31 +48,5 @@ func TestNewFallbackProviderSES(t *testing.T) {
 	}
 	if _, ok := provider.(*sesdeps.Provider); !ok {
 		t.Fatalf("expected *ses.Provider, got %T", provider)
-	}
-}
-
-func TestNewMailerUsesOperatorOnlyWhenNoKey(t *testing.T) {
-	t.Setenv("PUG_DASHBOARD_BASE_URL", "https://dashboard.example")
-	t.Setenv("PUG_EMAIL_FROM", "noreply@example.com")
-	t.Setenv("PUG_EMAIL_PROVIDER_SECRET_KEY", "")
-
-	originalFactory := fallbackProviderFactory
-	t.Cleanup(func() { fallbackProviderFactory = originalFactory })
-
-	called := false
-	fallbackProviderFactory = func(context.Context) (coreemail.Provider, error) {
-		called = true
-		return &fakeProvider{}, nil
-	}
-
-	mailer, err := newMailerWithResolver(context.Background(), nil, nil)
-	if err != nil {
-		t.Fatalf("newMailerWithResolver: %v", err)
-	}
-	if !called {
-		t.Fatal("expected fallback factory to be called")
-	}
-	if mailer == nil {
-		t.Fatal("expected mailer")
 	}
 }

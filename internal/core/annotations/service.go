@@ -11,7 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/xid"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -22,6 +25,7 @@ import (
 	"github.com/pug-sh/pug/internal/deps/telemetry"
 	commonannotationsv1 "github.com/pug-sh/pug/internal/gen/proto/common/annotations/v1"
 	annotationsv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1"
+	insightsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1"
 	"github.com/pug-sh/pug/internal/gen/repo/dbread"
 	"github.com/pug-sh/pug/internal/gen/repo/dbwrite"
 	"github.com/pug-sh/pug/internal/slogx"
@@ -35,21 +39,99 @@ var (
 	ErrNotEditable      = errors.New("a burst note can be dismissed but not edited")
 	ErrUnknownProject   = errors.New("annotation project has no row")
 	ErrUnsupportedEmoji = errors.New("emoji is not one Twemoji draws")
+	// ErrInvalidRange is a note whose end isn't 1 minute to 400 days after its
+	// start, or an ongoing note with an end. A write meets it when the fields it
+	// replaces clash with the ones it keeps.
+	ErrInvalidRange = errors.New("annotation range is invalid")
+	// ErrChanged is a write with an etag the note no longer has: it changed
+	// since the caller read it.
+	ErrChanged = errors.New("annotation changed since it was read")
+	// ErrInvalidChartQuery is a chart query Postgres can't store: one holding a
+	// NUL, which event data can carry into a filter value.
+	ErrInvalidChartQuery = errors.New("annotation chart query holds a NUL")
 )
+
+// etagOf is the etag of a note at version, the count of writes to it.
+func etagOf(version int64) string { return strconv.FormatInt(version, 10) }
+
+// etagVersion is the version an etag was given at, or -1, which no note is at,
+// for one never given, such as "007" or a number past int64.
+func etagVersion(etag string) int64 {
+	v, err := strconv.ParseInt(etag, 10, 64)
+	if err != nil || etagOf(v) != etag {
+		return -1
+	}
+	return v
+}
 
 // PersonNote is what a person sets on a note.
 type PersonNote struct {
 	Text     string
 	Start    time.Time
+	End      time.Time // zero on a point and on an ongoing note
+	Ongoing  bool
 	Emoji    string // "" for the category's default
 	Category commonannotationsv1.Category
 	URI      string // "" or https
+	// ChartQuery is the query of the chart the note was written on, nil for
+	// none.
+	ChartQuery *insightsv1.InsightQuerySpec
 }
 
 // Fields names the fields an Update replaces. A field left out keeps its
 // stored value.
 type Fields struct {
-	Text, Start, Emoji, Category, URI bool
+	Text, Start, End, Ongoing, Emoji, Category, URI, ChartQuery bool
+}
+
+// chartQuery is a note's chart query as stored: protojson, or NULL for none.
+func chartQuery(n PersonNote) ([]byte, error) {
+	if n.ChartQuery == nil {
+		return nil, nil
+	}
+	b, err := protojson.Marshal(n.ChartQuery)
+	if err != nil {
+		return nil, fmt.Errorf("encode chart query: %w", err)
+	}
+	return b, nil
+}
+
+// reversedRange is the message tstzrange refuses a lower bound above its
+// upper one with. Its data exception names no column, so the message is what
+// tells it from any other.
+const reversedRange = "range lower bound must be less than or equal to range upper bound"
+
+// rangeViolation reports whether err is one of the checks on a note's range
+// refusing a write. An end before the start fails before any check does: the
+// generated span column's tstzrange refuses it with a data exception.
+func rangeViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case pgerrcode.DataException:
+		return pgErr.Message == reversedRange
+	case pgerrcode.CheckViolation:
+		return pgErr.ConstraintName == "annotations_span_length" || pgErr.ConstraintName == "annotations_ongoing_has_no_end"
+	}
+	return false
+}
+
+// nulInJSON reports whether err is jsonb refusing a NUL, which it can't store.
+// Text refuses NUL in validation, so on a note's writes only the chart query
+// can hold one.
+func nulInJSON(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgerrcode.UntranslatableCharacter
+}
+
+// endTime is a note's end as stored: NULL on a point and on an ongoing note.
+func endTime(n PersonNote) pgtype.Timestamptz {
+	if n.End.IsZero() {
+		return pgtype.Timestamptz{}
+	}
+	return postgres.NewTimestamptz(n.End)
 }
 
 type Service struct {
@@ -129,49 +211,87 @@ func (s *Service) Create(ctx context.Context, projectID, authorID string, n Pers
 	if n.Emoji != "" && !drawable(n.Emoji) {
 		return nil, ErrUnsupportedEmoji
 	}
+	query, err := chartQuery(n)
+	if err != nil {
+		return nil, err
+	}
 	id := xid.New().String()
 	if err := s.write.CreateAnnotation(ctx, dbwrite.CreateAnnotationParams{
-		ID:        id,
-		ProjectID: projectID,
-		StartTime: postgres.NewTimestamptz(n.Start),
-		Text:      n.Text,
-		AuthorID:  authorID,
-		Emoji:     n.Emoji,
-		Category:  n.Category.String(),
-		Uri:       n.URI,
+		ID:         id,
+		ProjectID:  projectID,
+		StartTime:  postgres.NewTimestamptz(n.Start),
+		EndTime:    endTime(n),
+		Ongoing:    n.Ongoing,
+		Text:       n.Text,
+		AuthorID:   authorID,
+		Emoji:      n.Emoji,
+		Category:   n.Category.String(),
+		Uri:        n.URI,
+		ChartQuery: query,
 	}); err != nil {
+		if rangeViolation(err) {
+			return nil, ErrInvalidRange
+		}
+		if nulInJSON(err) {
+			return nil, ErrInvalidChartQuery
+		}
 		return nil, fmt.Errorf("create annotation: %w", err)
 	}
 	return s.get(ctx, projectID, id)
 }
 
 // Update replaces the fields of a person's note that replace names, from n,
-// and keeps the rest; the last write wins. With no field named it writes
-// nothing and returns the note, as AIP-134 has an empty update mask do. It
-// returns ErrUnsupportedEmoji for an emoji Twemoji doesn't draw,
+// and keeps the rest. With an etag it writes only if the note is still at that
+// etag, and returns ErrChanged otherwise; with none the last write wins. With
+// no field named it writes nothing and returns the note, as AIP-134 has an
+// empty update mask do, still holding to the etag. It returns
+// ErrUnsupportedEmoji for an emoji Twemoji doesn't draw, ErrInvalidRange
+// when the fields it replaces and the ones it keeps make an invalid range,
 // ErrNotEditable for a burst note, and ErrNotFound when the project has no
 // such note, or the burst note is deleted.
-func (s *Service) Update(ctx context.Context, projectID, id string, n PersonNote, replace Fields) (_ *annotationsv1.Annotation, err error) {
+func (s *Service) Update(ctx context.Context, projectID, id, etag string, n PersonNote, replace Fields) (_ *annotationsv1.Annotation, err error) {
 	defer func() { recordFailure(ctx, "update", err) }()
 	if replace.Emoji && n.Emoji != "" && !drawable(n.Emoji) {
 		return nil, ErrUnsupportedEmoji
 	}
 	var updated int64
 	if replace != (Fields{}) {
+		// Only a chart query the edit names is bound: Postgres converts every
+		// parameter, so one it keeps could still refuse the write.
+		var query []byte
+		if replace.ChartQuery {
+			if query, err = chartQuery(n); err != nil {
+				return nil, err
+			}
+		}
 		updated, err = s.write.UpdatePersonAnnotation(ctx, dbwrite.UpdatePersonAnnotationParams{
-			SetText:      replace.Text,
-			Text:         n.Text,
-			SetStartTime: replace.Start,
-			StartTime:    postgres.NewTimestamptz(n.Start),
-			SetEmoji:     replace.Emoji,
-			Emoji:        n.Emoji,
-			SetCategory:  replace.Category,
-			Category:     n.Category.String(),
-			SetUri:       replace.URI,
-			Uri:          n.URI,
-			ProjectID:    projectID,
-			ID:           id,
+			SetText:       replace.Text,
+			Text:          n.Text,
+			SetStartTime:  replace.Start,
+			StartTime:     postgres.NewTimestamptz(n.Start),
+			SetEndTime:    replace.End,
+			EndTime:       endTime(n),
+			SetOngoing:    replace.Ongoing,
+			Ongoing:       n.Ongoing,
+			SetEmoji:      replace.Emoji,
+			Emoji:         n.Emoji,
+			SetCategory:   replace.Category,
+			Category:      n.Category.String(),
+			SetUri:        replace.URI,
+			Uri:           n.URI,
+			SetChartQuery: replace.ChartQuery,
+			ChartQuery:    query,
+			CheckEtag:     etag != "",
+			Version:       etagVersion(etag),
+			ProjectID:     projectID,
+			ID:            id,
 		})
+		if rangeViolation(err) {
+			return nil, ErrInvalidRange
+		}
+		if nulInJSON(err) {
+			return nil, ErrInvalidChartQuery
+		}
 		if err != nil {
 			return nil, fmt.Errorf("update annotation: %w", err)
 		}
@@ -183,40 +303,59 @@ func (s *Service) Update(ctx context.Context, projectID, id string, n PersonNote
 	switch {
 	case note.GetOrigin() == annotationsv1.Origin_ORIGIN_BURST:
 		return nil, ErrNotEditable
-	case updated == 0 && replace != (Fields{}):
-		return nil, ErrNotFound
+	case replace != (Fields{}) && updated == 0:
+		// A person's note is there, so only its etag kept the write out.
+		return nil, ErrChanged
+	case replace == (Fields{}) && etag != "" && note.GetEtag() != etag:
+		return nil, ErrChanged
 	}
 	return note, nil
 }
 
 // Delete deletes a person's note, and soft-deletes a burst note, so that later
-// passes extend it instead of noting its burst again. It returns ErrNotFound
-// when the project has no such note, or the burst note is already deleted.
-func (s *Service) Delete(ctx context.Context, projectID, id string) (err error) {
+// passes extend it instead of noting its burst again. With an etag it does so
+// only if the note is still at that etag, and returns ErrChanged otherwise. It
+// returns ErrNotFound when the project has no such note, or the burst note is
+// already deleted.
+func (s *Service) Delete(ctx context.Context, projectID, id, etag string) (err error) {
 	defer func() { recordFailure(ctx, "delete", err) }()
-	deleted, err := s.write.DeletePersonAnnotation(ctx, dbwrite.DeletePersonAnnotationParams{ProjectID: projectID, ID: id})
+	check, version := etag != "", etagVersion(etag)
+	deleted, err := s.write.DeletePersonAnnotation(ctx, dbwrite.DeletePersonAnnotationParams{
+		ProjectID: projectID, ID: id, CheckEtag: check, Version: version,
+	})
 	if err != nil {
 		return fmt.Errorf("delete annotation: %w", err)
 	}
 	if deleted > 0 {
 		return nil
 	}
-	dismissed, err := s.write.DismissBurstAnnotation(ctx, dbwrite.DismissBurstAnnotationParams{ProjectID: projectID, ID: id})
+	dismissed, err := s.write.DismissBurstAnnotation(ctx, dbwrite.DismissBurstAnnotationParams{
+		ProjectID: projectID, ID: id, CheckEtag: check, Version: version,
+	})
 	if err != nil {
 		return fmt.Errorf("dismiss burst annotation: %w", err)
 	}
-	if dismissed == 0 {
+	if dismissed > 0 {
+		return nil
+	}
+	if !check {
 		return ErrNotFound
 	}
-	return nil
+	// Neither wrote: the note is gone, or only its etag kept the write out.
+	if _, err := s.get(ctx, projectID, id); err != nil {
+		return err
+	}
+	return ErrChanged
 }
 
 // recordFailure logs and records an error a person-facing method returns,
 // where it was met, so the handler only translates it. ErrNotFound,
-// ErrNotEditable and ErrUnsupportedEmoji are answers, not failures. The burst pass logs and records
+// ErrNotEditable, ErrUnsupportedEmoji, ErrInvalidRange and ErrChanged are
+// answers, not failures. The burst pass logs and records
 // the errors of the methods it calls itself, with the step and project.
 func recordFailure(ctx context.Context, op string, err error) {
-	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotEditable) || errors.Is(err, ErrUnsupportedEmoji) {
+	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotEditable) || errors.Is(err, ErrUnsupportedEmoji) ||
+		errors.Is(err, ErrInvalidRange) || errors.Is(err, ErrChanged) || errors.Is(err, ErrInvalidChartQuery) {
 		return
 	}
 	slog.ErrorContext(ctx, "annotation "+op+" failed", slogx.Error(err))
@@ -251,6 +390,7 @@ func decode(r dbread.ListAnnotationsRow) (*annotationsv1.Annotation, error) {
 		Category:   commonannotationsv1.Category(category).Enum(),
 		CreateTime: timestamppb.New(r.CreateTime.Time),
 		UpdateTime: timestamppb.New(r.UpdateTime.Time),
+		Etag:       proto.String(etagOf(r.Version)),
 	}
 	if r.AuthorDisplayName != "" {
 		b.AuthorDisplayName = proto.String(r.AuthorDisplayName)
@@ -264,12 +404,24 @@ func decode(r dbread.ListAnnotationsRow) (*annotationsv1.Annotation, error) {
 	if r.EndTime.Valid {
 		b.EndTime = timestamppb.New(r.EndTime.Time)
 	}
+	if r.Ongoing {
+		b.Ongoing = proto.Bool(true)
+	}
 	if r.Burst != nil {
 		d, err := decodeBurst(r.Burst)
 		if err != nil {
 			return nil, fmt.Errorf("annotation %s: %w", r.ID, err)
 		}
 		b.Burst = d
+	}
+	if r.ChartQuery != nil {
+		// As decodeBurst does, so a server rolled back past a newer one still
+		// lists the notes written on the newer one's charts.
+		q := &insightsv1.InsightQuerySpec{}
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(r.ChartQuery, q); err != nil {
+			return nil, fmt.Errorf("annotation %s: decode chart query: %w", r.ID, err)
+		}
+		b.ChartQuery = q
 	}
 	return b.Build(), nil
 }

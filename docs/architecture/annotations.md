@@ -104,7 +104,7 @@ A Postgres migration (036) creates `annotations`:
 | `id` | `char(20)` primary key | an xid, like the other tables |
 | `project_id` | `char(20)` not null, references `projects(id)` on delete cascade | |
 | `start_time` | `timestamptz` not null | the point a person picked, or a burst's first event |
-| `end_time` | `timestamptz` | a burst's last event; null for a person's note |
+| `end_time` | `timestamptz` | a burst's last event, or the end of a person's range; null on a point and on an ongoing note |
 | `text` | `text` not null | 1 to 500 characters |
 | `origin` | `varchar(30)` not null | the proto enum name: `ORIGIN_PERSON` or `ORIGIN_BURST` |
 | `author_id` | `char(20)`, references `customers(id)` on delete set null | who wrote a person's note |
@@ -116,23 +116,56 @@ A Postgres migration (036) creates `annotations`:
 | `emoji` | `text` not null default `''` | one emoji the dashboard draws as Twemoji; `''` for the category's default |
 | `category` | `varchar(40)` not null default `'CATEGORY_UNSPECIFIED'` | the proto enum name of `common.annotations.v1.Category`; every burst note is `CATEGORY_TRAFFIC` |
 | `uri` | `text` not null default `''` | a link the note is about; `''` for none |
+| `ongoing` | `boolean` not null default false | a person's range that hasn't ended: it has no `end_time` yet |
+| `span` | `tstzrange`, generated and stored | what `List` overlaps its window with |
+| `chart_query` | `jsonb` | the query of the chart a person wrote the note on: protojson of `shared.insights.v1.InsightQuerySpec`; null for none |
+| `version` | `bigint` not null default 0 | how many times the note was written, which its etag is |
 
 Migration 037 adds the last three, and files burst notes written
 before it in Traffic, with U+1F916 (a robot face), as the burst pass now writes them.
+
+Migration 038 adds `ongoing` and `span`, and lets a person's note be a
+range. A note's `span` is:
+- `[start, start]` on a point, since `[start, start)` is empty and overlaps nothing;
+- `[start, end)` on a person's range, end exclusive;
+- `[start, end]` on a burst note, both ends being visitors' arrivals;
+- `[start,)` on an ongoing note, with no upper bound, so every window after its start finds it.
+
+Migration 039 adds `chart_query`. It is read as `burst` is, dropping
+the fields and enum values the server doesn't know, so a server rolled back past a newer one
+still lists the notes written on the newer one's charts.
+
+Migration 039 also adds `version`, which the trigger `annotations_bump_version` raises by one on
+every update, whatever the query sets: a person's `Update`, the burst pass's extension, a
+dismissal, and a write from a server that predates the column, during a rolling upgrade. A
+note's etag is its version. A
+counter, not `update_time`: `moddatetime` stamps the transaction's start time, so two writes in
+one transaction would leave one `update_time`, and an etag read from it wouldn't change on
+every write.
 
 Check constraints:
 - `origin` is one of the two names.
 - A burst note has `burst`, `setup_key`, `new_since_time` and an `end_time`, and a person's note
   has no `burst`, `setup_key` or `new_since_time`.
-- An `end_time` is no earlier than its `start_time` and at most 24 hours after it, and a
-  `new_since_time` no later than its `start_time`. The pass never writes a longer span, and the
-  bound lets `List` start its index scan 24 hours before the window.
+- `annotations_span_length`: a burst note's `end_time` is 0 to 24 hours after its `start_time`,
+  which the pass's recount depends on, and a person's is at least 1 minute after it.
+- A person's range someone types, both ends at once or either end moved, runs at most 400 days,
+  so a typo can't paint a whole chart. Ending an ongoing note is exempt, however long it ran, and
+  so is a write that leaves both ends as they were, such as an edit of the text. A check can't
+  see the stored row, so the trigger `annotations_cap_typed_range` holds this rule, and its
+  violation names `annotations_span_length`, which the service maps as it does the check's. The
+  400 days are written as 9600 hours: `timestamptz` plus `'400 days'` counts calendar days in
+  the session's time zone, and across a DST change would miss the API's bound by an hour.
+- `annotations_ongoing_has_no_end`: an ongoing note has no `end_time`.
+- A `new_since_time` is no later than its `start_time`.
 - Only a burst note has a `delete_time`, and only a person's note has an `author_id`.
 - An `emoji` is at most 64 bytes, a `category` is one of `Category`'s names, and a `uri` is
   empty or an https link of at most 2048 characters.
 
 Indexes:
-- `(project_id, start_time, id)`, to list a window and page through it.
+- `annotations_project_span_idx`: GiST on `(project_id, span)`, to find the notes overlapping a
+  window. It needs `btree_gist`, for `project_id`.
+- `(project_id, start_time, id)`, to page through them in order.
 - `(project_id, setup_key, end_time)` where `origin = 'ORIGIN_BURST'`, for the pass's lookups.
 
 Queries go in `schema/postgres/queries/read/` and `write/`, by the sqlc conventions.
@@ -145,27 +178,44 @@ A new package `dashboard.annotations.v1`: sign-in only, project from `x-project-
 - **`List`** returns the notes that overlap `[start_time, end_time)`, ordered by `start_time`,
   without dismissed ones. It pages with `page_size` (default 100, max 500), `page_token` and
   `next_page_token` (AIP-158).
-- **`Create`** takes `text` and `start_time`, and may take an `emoji`, a `category` and a `uri`.
-  Its origin is always person, and its author is the caller.
+- **`Create`** takes `text` and `start_time`, and may take an `end_time` for a range, `ongoing`
+  for a range that hasn't ended, an `emoji`, a `category`, a `uri`, and the `chart_query` of the
+  chart it is written on. Its origin is always person, and its author is the caller.
 - **`Update`** changes a person's note as AIP-134 describes:
   - With no `update_mask`, it replaces the fields the request sets and keeps the rest, so a
     client built before a field existed never clears it. `text` and `start_time` are then
     required.
   - With a mask, it replaces exactly the fields the mask names: `text`, `start_time`, `emoji`,
-    `category` and `uri`, or `*` for all of them. A named field the request leaves unset is
-    cleared, so `text` and `start_time` are required when named. An empty mask changes nothing
-    and returns the note.
+    `category`, `uri`, `end_time`, `ongoing` and `chart_query`, or `*` for all of them. A named
+    field the request leaves unset is cleared, so `text` and `start_time` are required when
+    named, and a mask naming `end_time` alone, with it unset, makes a range a point. An empty
+    mask changes nothing and returns the note.
+  - The dashboard ends an ongoing note by sending `end_time` and `ongoing = false` together.
+  - A request can be valid alone and still clash with what's stored: `ongoing` on a note that
+    keeps its end, or a range someone types past 400 days, which only the stored note can tell
+    from one that ends an ongoing note or keeps both ends. The database's checks and its trigger
+    refuse it, and the service maps their violation to `ErrInvalidRange`, which answers
+    `InvalidArgument` with `ANNOTATION_RANGE_INVALID`. Nothing changes.
   - A burst note can't be edited (`FailedPrecondition`). New reasons go in
     `common/errors/v1/errors.proto`, for example `ERROR_REASON_ANNOTATION_NOT_FOUND`, and one
     for editing a burst note.
   - The partial update is one statement, `UpdatePersonAnnotation`, with a `set_` flag per field.
+  - With an `etag` (AIP-154), it writes only if the note is still at that etag. Otherwise it
+    answers `Aborted` with `ANNOTATION_CHANGED`, and nothing changes. An empty mask holds to
+    the etag too. Without one the last write wins.
 - **`Delete`** deletes a person's note. A burst note is soft-deleted, as in AIP-164: `Delete`
   sets `delete_time` and keeps the row, so later passes extend that row instead of writing the
   note again. `List` leaves soft-deleted notes out, and there is no `Undelete` yet. The RPC's
-  leading comment says all of this.
+  leading comment says all of this. With an `etag` it holds to it as `Update` does.
+- The etag is a condition in each write's `WHERE` clause, so the check and the write are one
+  statement. When a write changes no row, the service reads the note: missing or deleted is
+  `NotFound`, a burst note on `Update` is `FailedPrecondition`, and anything else is
+  `ANNOTATION_CHANGED`.
 
 `Annotation` carries:
-- `id`, `start_time`, and `end_time` (unset on a point);
+- `id`, `start_time`, and `end_time`: exclusive on a person's range, inclusive on a burst note,
+  where it is the last new visitor's arrival, and unset on a point and on an ongoing note;
+- `ongoing`, set on a person's range that hasn't ended, which the dashboard draws to now;
 - `text`;
 - `origin` (enum `Origin`: `ORIGIN_UNSPECIFIED`, `ORIGIN_PERSON`, `ORIGIN_BURST`);
 - the author's display name (output only). An author who never set one, as a magic-link sign-up
@@ -173,9 +223,13 @@ A new package `dashboard.annotations.v1`: sign-in only, project from `x-project-
   them. It is empty on a burst note and once the author is deleted;
 - `burst` (set on a burst note);
 - `create_time` and `update_time`;
+- `etag` (output only), which changes on every write to the note's row. The author's display
+  name, read from their account, can change without it;
 - `emoji` (unset for the category's default), `category` (enum `Category`: release, campaign,
   incident, experiment, traffic, data, audience and other, or unspecified) and `uri` (unset for
-  none).
+  none);
+- `chart_query`, the query of the chart the note was written on, or unset. The dashboard draws
+  the note in full on charts like it and muted on others; it never limits where the note shows.
 
 **Emoji are Twemoji's.** An emoji must be one the dashboard can draw.
 `internal/core/annotations/twemoji.txt` is a byte copy of the app's manifest
@@ -195,12 +249,25 @@ release updates pug's copy first, so pug never refuses an emoji the dashboard of
 Validation stays in protovalidate:
 - the text's length;
 - `start_time` required;
-- `end_time` after `start_time` when both are set;
+- a `List` window whose `end_time` is after its `start_time`;
+- an `end_time` 1 minute to 400 days after `start_time`, and no `end_time` on an ongoing note,
+  as message rules on both requests. On `Update` both rules judge only the fields the update
+  writes: all it sets with no mask, or those the mask names. A field the mask leaves out isn't
+  written, whatever the request holds there, and the stored value then decides, in the
+  database's checks. `Update`'s rule holds only the 1 minute: whether a range may run past 400
+  days depends on the stored note, so the trigger decides it;
 - `origin`, `burst` and the author output only;
 - an `emoji` of at most 64 bytes, a defined `category`, and a `uri` that is an https link of at
   most 2048 characters;
+- a `chart_query` under `InsightQuerySpec`'s own rules. One holding a NUL, which event data can
+  carry into a filter value and `jsonb` can't store, is refused by Postgres, and the service maps
+  that refusal (SQLSTATE 22P05) to `InvalidArgument` with `ANNOTATION_CHART_QUERY_INVALID`;
+- an `etag` of 1 to 20 digits on `Update` and `Delete`;
 - an `update_mask` naming only the fields above, or `*`, with message rules requiring `text` and
   `start_time` unless the mask leaves them out.
+
+The database's own checks repeat the range rules (Data, above), since an `Update` that replaces
+one field is judged with the ones it keeps.
 
 ### Authorization
 
@@ -393,8 +460,24 @@ the server's zone.
 ### Project deletion, erasure, retention
 
 Notes cascade from `projects` when the purge job deletes the project row. Add `annotations` to
-the Postgres table in `project-deletion.md`. Notes hold no visitor data, so data-subject erasure
-leaves them alone, and event retention doesn't apply to them.
+the Postgres table in `project-deletion.md`. Event retention doesn't apply to notes.
+
+A burst note holds no visitor data. A person's note can, in its chart query: a chart filtered on
+a person's distinct id or external id names them. Data-subject erasure's freeze clears
+`chart_query`, in the transaction that deletes the person's other Postgres rows, on the project's
+notes whose chart query holds one of the request's identifiers as a whole string value at any
+depth (`ClearAnnotationChartQueriesNaming`). The note itself stays, and its etag moves. The
+transaction that completes the request clears them again, for a note saved since the freeze from
+a chart open since before. It holds note writes back first, after the ones under way commit, so a
+note saved meanwhile is either cleared or saved after the request completes. A note saved after
+that is new data, as an event after the request's cut is (`erasure.md`, "Late writes"). A delete
+by id finds a person that only a chart query still names, such as once retention deleted their
+events, so a repeat call clears it (`profiles.md`).
+Erasure doesn't reach:
+- a filter matching part of an identifier, such as a `contains` or prefix filter;
+- a person's name or id typed into a note's text, which is the writer's, as a dashboard's name is;
+- a value that identifies the person but isn't one of the request's identifiers, such as an email
+  typed as a filter value on an event property.
 
 ### Telemetry
 
@@ -414,6 +497,11 @@ It records errors where they're detected (`telemetry.RecordError`), by the conve
   build line in the `Makefile`, beside `cron-purge`.
 - The deployment config, outside this repository: a CronJob every 5 minutes, with the switch, and
   the scan's cap when a project needs more than 4 GiB.
+- `btree_gist`: migration 038 creates it. It is a trusted extension, so a migration role with
+  CREATE on the database can create it, which is less than migration 001's `moddatetime` needs. A
+  self-hoster who creates extensions beforehand, as an operator's init SQL or a managed Postgres's
+  allow-list does, adds `btree_gist` beside `moddatetime`. The self-hosting docs at pug-sh/docs
+  say the same.
 - This document, kept current as it's built.
 
 ### Testing

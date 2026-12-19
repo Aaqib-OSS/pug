@@ -22,8 +22,10 @@ import (
 	"github.com/pug-sh/pug/internal/apperr"
 	coreannotations "github.com/pug-sh/pug/internal/core/annotations"
 	commonannotationsv1 "github.com/pug-sh/pug/internal/gen/proto/common/annotations/v1"
+	commonv1 "github.com/pug-sh/pug/internal/gen/proto/common/v1"
 	annotationsv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1/annotationsv1connect"
+	insightsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1"
 	"github.com/pug-sh/pug/internal/gen/repo/dbread"
 	"github.com/pug-sh/pug/internal/testutil"
 )
@@ -48,6 +50,9 @@ func TestAnnotationErrors(t *testing.T) {
 		{coreannotations.ErrNotFound, connect.CodeNotFound, apperr.ReasonAnnotationNotFound},
 		{coreannotations.ErrNotEditable, connect.CodeFailedPrecondition, apperr.ReasonAnnotationNotEditable},
 		{coreannotations.ErrUnsupportedEmoji, connect.CodeInvalidArgument, apperr.ReasonAnnotationEmojiUnsupported},
+		{coreannotations.ErrInvalidRange, connect.CodeInvalidArgument, apperr.ReasonAnnotationRangeInvalid},
+		{coreannotations.ErrChanged, connect.CodeAborted, apperr.ReasonAnnotationChanged},
+		{coreannotations.ErrInvalidChartQuery, connect.CodeInvalidArgument, apperr.ReasonAnnotationChartQueryInvalid},
 		{context.Canceled, connect.CodeCanceled, ""},
 		{errors.New("boom"), connect.CodeInternal, ""},
 	} {
@@ -329,4 +334,214 @@ func TestUpdateFields(t *testing.T) {
 			t.Errorf("Update masking origin = %v, want InvalidArgument", err)
 		}
 	})
+}
+
+// TestUpdateRanges pins a range through the wire: an Update from a client that
+// predates ranges keeps one, a mask naming end_time alone changes only the end,
+// and a change the stored note makes invalid answers InvalidArgument.
+func TestUpdateRanges(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	t0 := time.Date(2026, 5, 12, 9, 0, 0, 0, time.UTC)
+	week := 7 * 24 * time.Hour
+	mask := func(paths ...string) *fieldmaskpb.FieldMask { return &fieldmaskpb.FieldMask{Paths: paths} }
+	// campaign creates "Campaign week", from t0 for a week.
+	campaign := func(t *testing.T) string {
+		t.Helper()
+		res, err := h.client.Create(ctx, connect.NewRequest(annotationsv1.CreateRequest_builder{
+			Text: proto.String("Campaign week"), StartTime: timestamppb.New(t0), EndTime: timestamppb.New(t0.Add(week)),
+		}.Build()))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		return res.Msg.GetAnnotation().GetId()
+	}
+	update := func(t *testing.T, b annotationsv1.UpdateRequest_builder) *annotationsv1.Annotation {
+		t.Helper()
+		res, err := h.client.Update(ctx, connect.NewRequest(b.Build()))
+		if err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		return res.Msg.GetAnnotation()
+	}
+	// extent is a note's start, end ("" for none) and ongoing flag, compared as text so a mismatch reads.
+	type extent struct {
+		start, end string
+		ongoing    bool
+	}
+	at := func(t time.Time) string { return t.Format(time.RFC3339Nano) }
+	check := func(t *testing.T, a *annotationsv1.Annotation, want extent) {
+		t.Helper()
+		got := extent{start: at(a.GetStartTime().AsTime()), ongoing: a.GetOngoing()}
+		if a.HasEndTime() {
+			got.end = at(a.GetEndTime().AsTime())
+		}
+		if got != want {
+			t.Errorf("note's extent = %+v, want %+v", got, want)
+		}
+	}
+
+	t.Run("no mask, only id, text and start time", func(t *testing.T) {
+		id := campaign(t)
+		later := t0.Add(time.Hour)
+		check(t, update(t, annotationsv1.UpdateRequest_builder{
+			Id: proto.String(id), Text: proto.String("Campaign"), StartTime: timestamppb.New(later),
+		}), extent{at(later), at(t0.Add(week)), false})
+	})
+	t.Run("a mask of end_time, end_time unset", func(t *testing.T) {
+		id := campaign(t)
+		check(t, update(t, annotationsv1.UpdateRequest_builder{
+			Id: proto.String(id), UpdateMask: mask("end_time"),
+		}), extent{at(t0), "", false})
+	})
+	t.Run("a mask of end_time, with no start time", func(t *testing.T) {
+		id := campaign(t)
+		check(t, update(t, annotationsv1.UpdateRequest_builder{
+			Id: proto.String(id), EndTime: timestamppb.New(t0.Add(2 * week)), UpdateMask: mask("end_time"),
+		}), extent{at(t0), at(t0.Add(2 * week)), false})
+	})
+	t.Run("ongoing on a note that keeps its end", func(t *testing.T) {
+		id := campaign(t)
+		_, err := h.client.Update(ctx, connect.NewRequest(annotationsv1.UpdateRequest_builder{
+			Id: proto.String(id), Ongoing: proto.Bool(true), UpdateMask: mask("ongoing"),
+		}.Build()))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument || reasonOf(err) != string(apperr.ReasonAnnotationRangeInvalid) {
+			t.Errorf("Update to ongoing, keeping the end = %v, reason %q; want InvalidArgument, %s",
+				err, reasonOf(err), apperr.ReasonAnnotationRangeInvalid)
+		}
+	})
+
+	// Past 400 days, the database decides: ending an ongoing note may run longer, and so may an update that leaves
+	// both ends as stored. Only a range someone types is held to them.
+	long := t0.Add(-401 * 24 * time.Hour)
+	ongoingSince := func(t *testing.T) string {
+		t.Helper()
+		res, err := h.client.Create(ctx, connect.NewRequest(annotationsv1.CreateRequest_builder{
+			Text: proto.String("Pricing test"), StartTime: timestamppb.New(long), Ongoing: proto.Bool(true),
+		}.Build()))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		return res.Msg.GetAnnotation().GetId()
+	}
+	for _, c := range []struct {
+		name string
+		mask *fieldmaskpb.FieldMask
+	}{{"no mask", nil}, {"a mask of *", mask("*")}} {
+		t.Run(c.name+", ending a note ongoing for over 400 days", func(t *testing.T) {
+			id := ongoingSince(t)
+			check(t, update(t, annotationsv1.UpdateRequest_builder{
+				Id: proto.String(id), Text: proto.String("Pricing test"), StartTime: timestamppb.New(long),
+				EndTime: timestamppb.New(t0), Ongoing: proto.Bool(false), UpdateMask: c.mask,
+			}), extent{at(long), at(t0), false})
+
+			// Then new text, with the ends as they were.
+			check(t, update(t, annotationsv1.UpdateRequest_builder{
+				Id: proto.String(id), Text: proto.String("Pricing test, done"), StartTime: timestamppb.New(long),
+				EndTime: timestamppb.New(t0), UpdateMask: c.mask,
+			}), extent{at(long), at(t0), false})
+		})
+	}
+	t.Run("no mask, a range typed over 400 days long", func(t *testing.T) {
+		id := campaign(t)
+		_, err := h.client.Update(ctx, connect.NewRequest(annotationsv1.UpdateRequest_builder{
+			Id: proto.String(id), Text: proto.String("Campaign week"), StartTime: timestamppb.New(long),
+			EndTime: timestamppb.New(t0),
+		}.Build()))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument || reasonOf(err) != string(apperr.ReasonAnnotationRangeInvalid) {
+			t.Errorf("Update to a range of 401 days = %v, reason %q; want InvalidArgument, %s",
+				err, reasonOf(err), apperr.ReasonAnnotationRangeInvalid)
+		}
+	})
+}
+
+func TestUpdateChartQuery(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	t0 := time.Date(2026, 5, 12, 9, 0, 0, 0, time.UTC)
+	views := func(path string) *insightsv1.InsightQuerySpec {
+		return insightsv1.InsightQuerySpec_builder{
+			InsightType: insightsv1.InsightType_INSIGHT_TYPE_TRENDS.Enum(),
+			Events: []*insightsv1.EventQuery{insightsv1.EventQuery_builder{
+				Event: commonv1.EventFilter_builder{Kind: proto.String("page_view")}.Build(),
+			}.Build()},
+			FilterGroups: []*insightsv1.FilterGroup{insightsv1.FilterGroup_builder{
+				Filters: []*commonv1.PropertyFilter{commonv1.PropertyFilter_builder{
+					Property: proto.String("$pathname"),
+					Operator: commonv1.FilterOperator_FILTER_OPERATOR_EQUALS.Enum(),
+					Value:    proto.String(path),
+				}.Build()},
+			}.Build()},
+		}.Build()
+	}
+	for _, c := range []struct {
+		name string
+		req  annotationsv1.UpdateRequest_builder // without its id
+		want *insightsv1.InsightQuerySpec        // nil for none
+	}{
+		{"no mask, only text and start time", annotationsv1.UpdateRequest_builder{
+			Text: proto.String("Pricing"), StartTime: timestamppb.New(t0),
+		}, views("/pricing")},
+		{"no mask, a chart query", annotationsv1.UpdateRequest_builder{
+			Text: proto.String("Pricing"), StartTime: timestamppb.New(t0), ChartQuery: views("/docs"),
+		}, views("/docs")},
+		{"a mask of chart_query, chart_query unset", annotationsv1.UpdateRequest_builder{
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"chart_query"}},
+		}, nil},
+		{"a mask of *", annotationsv1.UpdateRequest_builder{
+			Text: proto.String("Pricing"), StartTime: timestamppb.New(t0), UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"*"}},
+		}, nil},
+	} {
+		created, err := h.client.Create(ctx, connect.NewRequest(annotationsv1.CreateRequest_builder{
+			Text: proto.String("Pricing page"), StartTime: timestamppb.New(t0), ChartQuery: views("/pricing"),
+		}.Build()))
+		if err != nil {
+			t.Fatalf("%s: Create: %v", c.name, err)
+		}
+		if got := created.Msg.GetAnnotation().GetChartQuery(); !proto.Equal(got, views("/pricing")) {
+			t.Errorf("%s: Create's chart_query = %v, want the one sent", c.name, got)
+		}
+		req := c.req
+		req.Id = proto.String(created.Msg.GetAnnotation().GetId())
+		res, err := h.client.Update(ctx, connect.NewRequest(req.Build()))
+		if err != nil {
+			t.Fatalf("%s: Update: %v", c.name, err)
+		}
+		if a := res.Msg.GetAnnotation(); a.HasChartQuery() != (c.want != nil) || !proto.Equal(a.GetChartQuery(), c.want) {
+			t.Errorf("%s: chart_query = %v, want %v", c.name, a.GetChartQuery(), c.want)
+		}
+	}
+}
+
+func TestStaleEtag(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	created, err := h.client.Create(ctx, connect.NewRequest(annotationsv1.CreateRequest_builder{
+		Text: proto.String("Launch"), StartTime: timestamppb.New(time.Date(2026, 5, 12, 9, 0, 0, 0, time.UTC)),
+	}.Build()))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	read := created.Msg.GetAnnotation()
+	if _, err := h.client.Update(ctx, connect.NewRequest(annotationsv1.UpdateRequest_builder{
+		Id: proto.String(read.GetId()), Etag: proto.String(read.GetEtag()), Text: proto.String("A"),
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"text"}},
+	}.Build())); err != nil {
+		t.Fatalf("Update with the etag read: %v", err)
+	}
+	stale := func(name string, err error) {
+		t.Helper()
+		if connect.CodeOf(err) != connect.CodeAborted || reasonOf(err) != string(apperr.ReasonAnnotationChanged) {
+			t.Errorf("%s with a stale etag = %v, reason %q; want Aborted, %s", name, err, reasonOf(err), apperr.ReasonAnnotationChanged)
+		}
+	}
+	_, err = h.client.Update(ctx, connect.NewRequest(annotationsv1.UpdateRequest_builder{
+		Id: proto.String(read.GetId()), Etag: proto.String(read.GetEtag()), Text: proto.String("B"),
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"text"}},
+	}.Build()))
+	stale("Update", err)
+	_, err = h.client.Delete(ctx, connect.NewRequest(annotationsv1.DeleteRequest_builder{
+		Id: proto.String(read.GetId()), Etag: proto.String(read.GetEtag()),
+	}.Build()))
+	stale("Delete", err)
 }
