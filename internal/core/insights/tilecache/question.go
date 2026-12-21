@@ -17,7 +17,7 @@ import (
 
 // builderVersion is part of every answer's key. Raise it in a change that makes a query
 // return something else, or the answers stored before it stay up for a day.
-const builderVersion = 1
+const builderVersion = 2
 
 // OldAfter is how long an answer on a chart by g stays recent. It is 0 for a chart whose
 // answers are never stored.
@@ -85,6 +85,13 @@ func Hash(req *insightsv1.QueryRequest) (string, error) {
 	q := proto.CloneOf(req)
 	q.ClearTimeRange()
 	q.ClearMaxAge()
+	// Formulas and the hidden flag only change what the chart draws from the answer.
+	if spec := q.GetSpec(); spec != nil {
+		spec.SetFormulas(nil)
+		for _, e := range spec.GetEvents() {
+			e.ClearHidden()
+		}
+	}
 	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(q)
 	if err != nil {
 		return "", err
