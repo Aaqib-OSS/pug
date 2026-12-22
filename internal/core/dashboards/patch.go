@@ -12,6 +12,7 @@ import (
 	"github.com/rs/xid"
 	"google.golang.org/protobuf/proto"
 
+	coreinsights "github.com/pug-sh/pug/internal/core/insights"
 	"github.com/pug-sh/pug/internal/core/insights/formula"
 	commonv1 "github.com/pug-sh/pug/internal/gen/proto/common/v1"
 	dashboardsv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/dashboards/v1"
@@ -110,6 +111,7 @@ type patchTile struct {
 	label   string // names the tile in errors
 	placed  bool   // the call set its position
 	queried bool   // the call set its spec
+	w, h    int32  // the size the call gave a new tile it didn't place; zero for its default
 }
 
 // PatchDashboard creates a dashboard or edits one in a single transaction. An
@@ -450,7 +452,7 @@ func defaultSize(p TilePayload) (w, h int32) {
 	case insightsv1.InsightType_INSIGHT_TYPE_TRENDS,
 		insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION,
 		insightsv1.InsightType_INSIGHT_TYPE_TOP_K,
-		// Never reaches a patch: the shared Upsert's tile.spec_drawable refuses it.
+		// Never reaches here: tile.spec_drawable and insight_tile.no_session_stats refuse it.
 		insightsv1.InsightType_INSIGHT_TYPE_SESSION_STATS:
 	}
 	switch p.ViewMode {
@@ -518,7 +520,8 @@ func (a rect) overlaps(b rect) bool {
 }
 
 // placeNewTiles puts each new tile the call didn't place below the lowest tile,
-// filling rows left to right. Every tile in a row takes the row's height.
+// filling rows left to right. Every tile in a row takes the row's height, but for
+// one the call sized.
 func placeNewTiles(tiles []patchTile) {
 	var bottom int32
 	var pending []int
@@ -535,12 +538,17 @@ func placeNewTiles(tiles []patchTile) {
 	var row []int
 	endRow := func() {
 		for _, i := range row {
-			tiles[i].payload.Position.SetH(rowH)
+			if tiles[i].h == 0 {
+				tiles[i].payload.Position.SetH(rowH)
+			}
 		}
 		x, y, rowH, row = 0, y+rowH, 0, row[:0]
 	}
 	for _, i := range pending {
-		w, h := defaultSize(tiles[i].payload)
+		w, h := tiles[i].w, tiles[i].h
+		if w == 0 {
+			w, h = defaultSize(tiles[i].payload)
+		}
 		if x+w > gridUnits {
 			endRow()
 		}
@@ -573,16 +581,19 @@ func checkPlacement(tiles []patchTile) error {
 	return nil
 }
 
-// checkQueries validates, as QueryDashboard does, the query of each insight tile
-// whose spec the call set, or of every insight tile when the window changed. It
-// also checks their formulas, which QueryDashboard doesn't.
+// checkQueries checks, as QueryDashboard does, the size and rules of the query of
+// each insight tile whose spec the call set, or of every insight tile when the
+// window changed. It also checks their formulas, which QueryDashboard doesn't.
 func checkQueries(tiles []patchTile, timeRange *commonv1.TimeRange, granularity insightsv1.Granularity, timezone string, all bool) error {
 	for _, t := range tiles {
 		insight, ok := t.payload.Content.(InsightTile)
 		if !ok || (!all && !t.queried) {
 			continue
 		}
-		if err := protovalidate.Validate(TileQuery(insight.Spec, timeRange, granularity, timezone)); err != nil {
+		if err := coreinsights.CheckSpecSize(insight.Spec); err != nil {
+			return &TileQueryError{Message: fmt.Sprintf("%s: %v", t.label, err)}
+		}
+		if err := protovalidate.Validate(TileQuery(insight.Spec, timeRange, granularity, timezone), protovalidate.WithFailFast()); err != nil {
 			return &TileQueryError{Message: fmt.Sprintf("%s doesn't fit the dashboard's window: %v", t.label, err)}
 		}
 		if err := checkFormulas(insight.Spec, t.label); err != nil {
