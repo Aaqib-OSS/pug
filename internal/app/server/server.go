@@ -15,6 +15,7 @@ import (
 	"connectrpc.com/grpcreflect"
 	"github.com/pug-sh/pug/internal/app/server/mcp"
 	pogrpc "github.com/pug-sh/pug/internal/app/server/rpc"
+	alertsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/alerts"
 	annotationsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/annotations"
 	appverificationrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/appverification"
 	audiencesrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/audiences"
@@ -24,6 +25,7 @@ import (
 	mcpgrantsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/mcpgrants"
 	orgsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/orgs"
 	"github.com/pug-sh/pug/internal/app/server/rpc/dashboard/projects"
+	trackinghealthrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/trackinghealth"
 	"github.com/pug-sh/pug/internal/app/server/rpc/dashboard/usage"
 	"github.com/pug-sh/pug/internal/app/server/rpc/public/auth"
 	publicdashboardsrpc "github.com/pug-sh/pug/internal/app/server/rpc/public/dashboards"
@@ -36,8 +38,10 @@ import (
 	"github.com/pug-sh/pug/internal/app/server/rpc/shared/insights"
 	sharedprofilesrpc "github.com/pug-sh/pug/internal/app/server/rpc/shared/profiles"
 	sharedprojectsrpc "github.com/pug-sh/pug/internal/app/server/rpc/shared/projects"
+	"github.com/pug-sh/pug/internal/app/server/unsubscribe"
 	"github.com/pug-sh/pug/internal/app/server/webhook"
 	"github.com/pug-sh/pug/internal/cookieless"
+	corealerts "github.com/pug-sh/pug/internal/core/alerts"
 	coreannotations "github.com/pug-sh/pug/internal/core/annotations"
 	"github.com/pug-sh/pug/internal/core/appverification"
 	coreaudiences "github.com/pug-sh/pug/internal/core/audiences"
@@ -51,9 +55,11 @@ import (
 	coreorgs "github.com/pug-sh/pug/internal/core/orgs"
 	coreprofiles "github.com/pug-sh/pug/internal/core/profiles"
 	coreprojects "github.com/pug-sh/pug/internal/core/projects"
+	coretrackinghealth "github.com/pug-sh/pug/internal/core/trackinghealth"
 	coreusage "github.com/pug-sh/pug/internal/core/usage"
 	"github.com/pug-sh/pug/internal/crawler"
 	"github.com/pug-sh/pug/internal/crawlerips"
+	"github.com/pug-sh/pug/internal/gen/proto/dashboard/alerts/v1/alertsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1/annotationsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/appverification/v1/appverificationv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/audiences/v1/audiencesv1connect"
@@ -63,6 +69,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/mcpgrants/v1/mcpgrantsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/orgs/v1/orgsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/projects/v1/projectsv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/dashboard/trackinghealth/v1/trackinghealthv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/usage/v1/usagev1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/public/auth/v1/authv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/public/dashboards/v1/publicdashboardsv1connect"
@@ -90,6 +97,15 @@ func Run(ctx context.Context) error {
 	defer d.close(ctx)
 
 	return start(ctx, d)
+}
+
+// newInsightsExecutor is what runs this server's queries for insights, findings and filter pickers.
+func newInsightsExecutor(ctx context.Context, d *deps) *coreinsights.Executor {
+	return coreinsights.NewExecutor(d.ch,
+		coreinsights.WithRollup30m(coreinsights.Rollup30mUsable(ctx, d.ch, d.insights)),
+		coreinsights.WithMaxMemoryUsage(d.insights.MaxMemoryUsage),
+		// Half of this server's connections, so that no single project can take them all.
+		coreinsights.WithProjectShare(d.ch.Stats().MaxOpenConns/2))
 }
 
 func start(ctx context.Context, d *deps) error {
@@ -120,7 +136,7 @@ func start(ctx context.Context, d *deps) error {
 	warnStalledDeletions(ctx, queriesRo.HasStalledProjectDeletions)
 	warnStalledErasures(ctx, queriesRo.HasStalledEraseRequests)
 	orgsSvc := coreorgs.NewServiceWithRoleCache(d.pgRo, d.pgW, d.nats, d.redis.Unwrap()).WithSSOConnections(sso.cipher, sso.checkIssuer)
-	insightsExecutor := coreinsights.NewExecutor(d.ch, coreinsights.WithRollup30m(coreinsights.Rollup30mUsable(ctx, d.ch, d.insights)))
+	insightsExecutor := newInsightsExecutor(ctx, d)
 	insightsSvc := coreinsights.NewService(insightsExecutor, d.redis.Unwrap())
 
 	handlerOpts := pogrpc.HandlerOptions(d.otelInterceptor, d.authz, orgsSvc)
@@ -187,8 +203,13 @@ func start(ctx context.Context, d *deps) error {
 	annotationsSvc := coreannotations.NewService(d.pgW)
 	annotationsPath, annotationsHandler := annotationsv1connect.NewAnnotationsServiceHandler(
 		annotationsrpc.NewServer(annotationsSvc), handlerOpts)
+	alertsSvc := corealerts.NewService(d.pgW)
+	alertsPath, alertsHandler := alertsv1connect.NewAlertsServiceHandler(
+		alertsrpc.NewServer(alertsSvc, d.alertEmails), handlerOpts)
 	audiencesPath, audiencesHandler := audiencesv1connect.NewAudiencesServiceHandler(
 		audiencesrpc.NewServer(coreaudiences.NewService(d.pgW, d.ch)), handlerOpts)
+	trackingHealthPath, trackingHealthHandler := trackinghealthv1connect.NewTrackingHealthServiceHandler(
+		trackinghealthrpc.NewServer(coretrackinghealth.NewService(d.ch)), handlerOpts)
 
 	// Shared
 	sharedProjectsPath, sharedProjectsHandler := sharedprojectsv1connect.NewProjectsServiceHandler(
@@ -245,7 +266,9 @@ func start(ctx context.Context, d *deps) error {
 	handle(appVerificationPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(appVerificationHandler)))
 	handle(dashboardsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(dashboardsHandler)))
 	handle(annotationsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(annotationsHandler)))
+	handle(alertsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(alertsHandler)))
 	handle(audiencesPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(audiencesHandler)))
+	handle(trackingHealthPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(trackingHealthHandler)))
 	handle(customersPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(customersHandler)))
 	handle(mcpGrantsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(mcpGrantsHandler)))
 	handle(usagePath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(usageHandler)))
@@ -303,6 +326,10 @@ func start(ctx context.Context, d *deps) error {
 	if webhook.MountBilling(mux, subscriptionSvc) {
 		slog.InfoContext(ctx, "mounted the payments webhook", slog.String("path", webhook.BillingPath(provider)))
 	}
+
+	// Always on, since the emails already sent keep their links when alerts are
+	// switched off. The token in the link is its only authentication.
+	unsubscribe.Mount(mux, alertsSvc, d.dashboardURL)
 
 	// WithCorrelationID wraps the whole mux so auth rejections (which happen outside
 	// the interceptor chain) carry an error_id too. ReadTimeout stays unset: it

@@ -11,9 +11,11 @@ import (
 	"syscall"
 
 	affiliatescron "github.com/pug-sh/pug/internal/app/cron/affiliates"
+	alertscron "github.com/pug-sh/pug/internal/app/cron/alerts"
 	burstscron "github.com/pug-sh/pug/internal/app/cron/bursts"
 	erasurecron "github.com/pug-sh/pug/internal/app/cron/erasure"
 	expiredtokenscron "github.com/pug-sh/pug/internal/app/cron/expiredtokens"
+	notescron "github.com/pug-sh/pug/internal/app/cron/notes"
 	purgecron "github.com/pug-sh/pug/internal/app/cron/purge"
 	retentioncron "github.com/pug-sh/pug/internal/app/cron/retention"
 	tilescron "github.com/pug-sh/pug/internal/app/cron/tiles"
@@ -262,6 +264,20 @@ var cronBurstsCmd = &cobra.Command{
 	Run:   run(burstscron.Run),
 }
 
+var cronNotesCmd = &cobra.Command{
+	Use:   "notes",
+	Short: "Run a notes pass; each source of notes switched off only logs what it would note",
+	Args:  cobra.NoArgs,
+	Run:   run(notescron.Run),
+}
+
+var cronAlertsCmd = &cobra.Command{
+	Use:   "alerts",
+	Short: "Run a pass of alert emails; with PUG_ALERT_EMAILS_ENABLED off it only logs what it would email",
+	Args:  cobra.NoArgs,
+	Run:   run(alertscron.Run),
+}
+
 var cronRetentionCmd = &cobra.Command{
 	Use:   "retention",
 	Short: "Run a retention pass; with PUG_RETENTION_ENABLED off it only logs what it would delete",
@@ -287,8 +303,8 @@ var emailToolCmd = &cobra.Command{
 }
 
 var emailPreviewCmd = &cobra.Command{
-	Use:   "preview <magic_link|invite>",
-	Short: "Render a transactional email to HTML (or --text) for preview",
+	Use:   "preview <magic_link|invite|traffic_gap>",
+	Short: "Render an email to HTML (or --text) for preview",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dotenv.LoadOrExit(cmd.Context())
@@ -331,8 +347,16 @@ func renderEmailPreview(ctx context.Context, r *coreemail.Renderer, kind, sample
 		return r.MagicLink(ctx, sampleLink)
 	case "invite":
 		return r.Invite(ctx, "Acme Inc", "Alice", sampleLink)
+	case "traffic_gap":
+		return r.TrafficGap(ctx, coreemail.TrafficGapAlert{
+			ProjectName:             "Acme Web",
+			UsualDailyVisitorCount:  60,
+			FirstWindowVisitorCount: 3,
+			ChartURL:                sampleLink,
+			UnsubscribeURL:          sampleLink,
+		})
 	default:
-		return "", "", fmt.Errorf("unknown email %q (want magic_link|invite)", kind)
+		return "", "", fmt.Errorf("unknown email %q (want magic_link|invite|traffic_gap)", kind)
 	}
 }
 
@@ -402,6 +426,8 @@ var devCmd = &cobra.Command{
 		fmt.Println("  "+yellow+"Expired tokens:"+reset, "not scheduled; run", cyan+"pug cron expired-tokens"+reset, "for one pass")
 		fmt.Println("  "+yellow+"Dashboard tiles:"+reset, "not scheduled; run", cyan+"pug cron tiles"+reset, "for one pass")
 		fmt.Println("  "+yellow+"Burst notes:"+reset, "not scheduled; run", cyan+"pug cron bursts"+reset, "for one pass")
+		fmt.Println("  "+yellow+"Traffic notes:"+reset, "not scheduled; run", cyan+"pug cron notes"+reset, "for one pass")
+		fmt.Println("  "+yellow+"Alert emails:"+reset, "not scheduled; run", cyan+"pug cron alerts"+reset, "for one pass")
 		fmt.Println()
 
 		fmt.Println(green + "  Press Ctrl+C to stop" + reset)
@@ -497,6 +523,8 @@ func init() {
 	cronCmd.AddCommand(cronAffiliatesCmd)
 	cronCmd.AddCommand(cronTilesCmd)
 	cronCmd.AddCommand(cronBurstsCmd)
+	cronCmd.AddCommand(cronNotesCmd)
+	cronCmd.AddCommand(cronAlertsCmd)
 	rootCmd.AddCommand(cronCmd)
 
 	rootCmd.AddCommand(affiliatesCmd)

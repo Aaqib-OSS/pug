@@ -462,6 +462,8 @@ func TestRoleGatedRPCsAreGated(t *testing.T) {
 		"/shared.profiles.v1.ProfilesService/GetDeletionRequest":      true,
 		"/shared.profiles.v1.ProfilesService/Delete":                  true,
 		"/shared.profiles.v1.ProfilesService/DeleteDataSubject":       true,
+
+		"/dashboard.trackinghealth.v1.TrackingHealthService/GetTrackingHealth": true,
 	}
 
 	for proc := range roleGated {
@@ -676,6 +678,8 @@ func TestSelfWriteRPCs(t *testing.T) {
 		"/dashboard.mcpgrants.v1.MCPGrantsService/ApproveAuthorization":  true,
 		"/dashboard.mcpgrants.v1.MCPGrantsService/ListGrants":            false,
 		"/dashboard.mcpgrants.v1.MCPGrantsService/RevokeGrant":           true,
+		"/dashboard.alerts.v1.AlertsService/GetSubscription":             false,
+		"/dashboard.alerts.v1.AlertsService/UpdateSubscription":          true,
 		"/shared.projects.v1.ProjectsService/List":                       false,
 		"/sdk.profiles.v1.ProfilesSDKService/Identify":                   false,
 		"/sdk.profiles.v1.ProfilesSDKService/BatchIdentify":              false,

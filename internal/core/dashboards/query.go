@@ -77,6 +77,7 @@ func RenderDashboard(
 	dashboard DashboardWithTiles,
 	overrides DashboardQueryOverrides,
 ) (RenderedDashboard, error) {
+	ctx = coreinsights.StopInTime(ctx) // the tiles that are done still go out
 	now := time.Now()
 	if overrides.TimeRange == nil {
 		// The default window ends at the start of the minute: ClickHouse's query cache
@@ -195,6 +196,9 @@ func renderInsightTile(
 		}
 		if invalid, ok := errors.AsType[*coreinsights.InvalidQueryError](err); ok {
 			return nil, "invalid query parameters: " + invalid.Message, nil
+		}
+		if limit, ok := errors.AsType[*coreinsights.LimitError](err); ok {
+			return nil, limit.Message, nil
 		}
 		return nil, "query failed", nil
 	}

@@ -125,7 +125,7 @@ func (r *userFlowRows) Scan(dest ...any) error {
 	row := r.rows[r.idx]
 	r.idx++
 	// QueryUserFlow scans step (Int32), source, target, then the count into a
-	// uint64 (ClickHouse count(DISTINCT) is UInt64) before narrowing to int64; the
+	// uint64 (ClickHouse count() is UInt64) before narrowing to int64; the
 	// mock must match those destination types positionally.
 	*dest[0].(*int32) = row[0].(int32)
 	*dest[1].(*string) = row[1].(string)
@@ -578,7 +578,9 @@ func TestRenderDashboard_PropagatesDeadlineExceeded(t *testing.T) {
 	}
 	insights := insightsOver(errQueryConn{queryErr: context.DeadlineExceeded})
 
-	_, err = RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
+	outOfTime, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	_, err = RenderDashboard(outOfTime, insights, dashboard, DashboardQueryOverrides{})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("RenderDashboard error = %v, want context.DeadlineExceeded propagated", err)
 	}
@@ -720,6 +722,141 @@ func TestRenderDashboard_PartialSuccessIsolatesFailure(t *testing.T) {
 	if ok.Result.GetSegmentation().GetTotal() != 42 {
 		t.Errorf("ok tile total = %v, want 42 (sibling failure must not poison it)", ok.Result.GetSegmentation().GetTotal())
 	}
+}
+
+// oneOverMemory is a ClickHouse on which only the queries for kind need too much memory.
+type oneOverMemory struct {
+	scalarConn
+	kind string
+}
+
+func (c oneOverMemory) Query(ctx context.Context, sql string, args ...any) (driver.Rows, error) {
+	if slices.Contains(args, any(c.kind)) {
+		return nil, insightstest.ErrOverMemory
+	}
+	return c.scalarConn.Query(ctx, sql, args...)
+}
+
+// The board loads around a tile that hit its limit, and the tile says what to change.
+func TestRenderDashboard_ATileAtItsLimit(t *testing.T) {
+	dashboard := DashboardWithTiles{
+		Dashboard: dbread.Dashboard{ProjectID: "proj", DefaultTimeRange: "TIME_RANGE_PRESET_LAST_7_DAYS", DefaultGranularity: "GRANULARITY_DAY"},
+	}
+	for _, kind := range []string{"huge", "small"} {
+		query, err := SpecMessageToMap(insightsv1.InsightQuerySpec_builder{
+			InsightType: insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION.Enum(),
+			Events:      []*insightsv1.EventQuery{insightsv1.EventQuery_builder{Event: commonv1.EventFilter_builder{Kind: &kind}.Build()}.Build()},
+		}.Build())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dashboard.Tiles = append(dashboard.Tiles, dbread.DashboardTile{ID: kind, Kind: int16(TileKindInsight), InsightQuery: query})
+	}
+	rendered, err := RenderDashboard(t.Context(), insightsOver(oneOverMemory{scalarConn{value: 42}, "huge"}), dashboard, DashboardQueryOverrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	huge, small := rendered.Tiles[0], rendered.Tiles[1]
+	if huge.Result != nil || huge.ErrorMessage != insightstest.TooMuchMemory {
+		t.Errorf("huge = %v, %q; want %q", huge.Result, huge.ErrorMessage, insightstest.TooMuchMemory)
+	}
+	if small.ErrorMessage != "" || small.Result.GetSegmentation().GetTotal() != 42 {
+		t.Errorf("small = %v, %q; want 42", small.Result, small.ErrorMessage)
+	}
+}
+
+// slowConn answers each query after 25 seconds.
+type slowConn struct{ scalarConn }
+
+func (c slowConn) Query(ctx context.Context, sql string, args ...any) (driver.Rows, error) {
+	select {
+	case <-time.After(25 * time.Second):
+		return c.scalarConn.Query(ctx, sql, args...)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// A board with more slow tiles than its request has time for still goes out, with those that are done.
+func TestRenderDashboard_AnswersInTime(t *testing.T) {
+	query, err := SpecMessageToMap(insightsv1.InsightQuerySpec_builder{
+		InsightType: insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION.Enum(),
+		Events:      []*insightsv1.EventQuery{insightsv1.EventQuery_builder{Event: commonv1.EventFilter_builder{Kind: proto.String("view")}.Build()}.Build()},
+	}.Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dashboard := DashboardWithTiles{
+		Dashboard: dbread.Dashboard{ProjectID: "proj", DefaultTimeRange: "TIME_RANGE_PRESET_LAST_7_DAYS", DefaultGranularity: "GRANULARITY_DAY"},
+		Tiles:     slices.Repeat([]dbread.DashboardTile{{Kind: int16(TileKindInsight), InsightQuery: query}}, 20),
+	}
+	insights := coreinsights.NewService(coreinsights.NewExecutor(slowConn{scalarConn{value: 42}}, coreinsights.WithProjectShare(5)), redis.NewClient(&redis.Options{}))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		began := time.Now()
+		rendered, err := RenderDashboard(ctx, insights, dashboard, DashboardQueryOverrides{})
+		if took := time.Since(began); err != nil || took != 57*time.Second {
+			t.Fatalf("after %s: %v; want the board after 57s", took, err)
+		}
+		done, late := 0, 0
+		for _, tile := range rendered.Tiles {
+			switch {
+			case tile.Result.GetSegmentation().GetTotal() == 42:
+				done++
+			case strings.HasSuffix(tile.ErrorMessage, "Try again in a moment."): // it got no turn, or was cut short
+				late++
+			}
+		}
+		if done != 10 || late != 10 {
+			t.Errorf("%d tiles done and %d late, want 10 and 10", done, late)
+		}
+	})
+}
+
+// oneEndless is a ClickHouse that never answers the queries for kind.
+type oneEndless struct {
+	scalarConn
+	kind string
+}
+
+func (c oneEndless) Query(ctx context.Context, sql string, args ...any) (driver.Rows, error) {
+	if slices.Contains(args, any(c.kind)) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.scalarConn.Query(ctx, sql, args...)
+}
+
+// The request's own deadline ends the whole board. A tile's is only that tile's.
+func TestRenderDashboard_ATileOutOfTime(t *testing.T) {
+	dashboard := DashboardWithTiles{
+		Dashboard: dbread.Dashboard{ProjectID: "proj", DefaultTimeRange: "TIME_RANGE_PRESET_LAST_7_DAYS", DefaultGranularity: "GRANULARITY_DAY"},
+	}
+	for _, kind := range []string{"endless", "small"} {
+		query, err := SpecMessageToMap(insightsv1.InsightQuerySpec_builder{
+			InsightType: insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION.Enum(),
+			Events:      []*insightsv1.EventQuery{insightsv1.EventQuery_builder{Event: commonv1.EventFilter_builder{Kind: &kind}.Build()}.Build()},
+		}.Build())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dashboard.Tiles = append(dashboard.Tiles, dbread.DashboardTile{ID: kind, Kind: int16(TileKindInsight), InsightQuery: query})
+	}
+	insights := insightsOver(oneEndless{scalarConn{value: 42}, "endless"}) // out here, since a Redis client keeps goroutines
+	synctest.Test(t, func(t *testing.T) {
+		rendered, err := RenderDashboard(t.Context(), insights, dashboard, DashboardQueryOverrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		endless, small := rendered.Tiles[0], rendered.Tiles[1]
+		if want := "This query didn't finish in time. Try again in a moment."; endless.Result != nil || endless.ErrorMessage != want {
+			t.Errorf("endless = %v, %q; want %q", endless.Result, endless.ErrorMessage, want)
+		}
+		if small.ErrorMessage != "" || small.Result.GetSegmentation().GetTotal() != 42 {
+			t.Errorf("small = %v, %q; want 42", small.Result, small.ErrorMessage)
+		}
+	})
 }
 
 func TestRenderDashboard_UserFlowTile(t *testing.T) {
