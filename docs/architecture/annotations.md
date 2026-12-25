@@ -37,8 +37,8 @@ exactly the case where the owner has nothing to remember.
   burst events as bots at ingest is the follow-up (approach B below).
 - Explaining ordinary spikes by comparing a day's sources, pages and devices with a normal day.
   That can write into the same notes later.
-- API-key and MCP access to notes. The service is sign-in only. A shared package can expose it
-  later, as dashboards has both.
+- Notes from a private key. A note shows who wrote it, and a key is nobody (see
+  [Over MCP](#over-mcp)).
 - Notes on public dashboard links.
 - Bursts in app traffic (screen views). Detection covers web page views only, as bot tagging
   does.
@@ -110,7 +110,7 @@ A Postgres migration (036) creates `annotations`:
 | `start_time` | `timestamptz` not null | the point a person picked, or a burst's first event |
 | `end_time` | `timestamptz` | a burst's last event, or the end of any other range; null on a point and on an ongoing note |
 | `text` | `text` not null | 1 to 500 characters |
-| `origin` | `varchar(30)` not null | the proto enum name: `ORIGIN_PERSON`, `ORIGIN_BURST`, `ORIGIN_TRAFFIC_SOURCE`, `ORIGIN_TRAFFIC_GAP`, `ORIGIN_MILESTONE`, `ORIGIN_PAGE_LAUNCH` or `ORIGIN_COOKIELESS_SHIFT` |
+| `origin` | `varchar(30)` not null | the proto enum name: `ORIGIN_PERSON`, `ORIGIN_BURST`, `ORIGIN_TRAFFIC_SOURCE`, `ORIGIN_TRAFFIC_GAP`, `ORIGIN_MILESTONE`, `ORIGIN_PAGE_LAUNCH`, `ORIGIN_COOKIELESS_SHIFT`, `ORIGIN_RELEASE` or `ORIGIN_CONTENT_LAUNCH` |
 | `author_id` | `char(20)`, references `customers(id)` on delete set null | who wrote a person's note |
 | `burst` | `jsonb` | a burst note's details: protojson of `BurstDetails` |
 | `setup_key` | `text` | a burst note's setup digest, which later passes match on |
@@ -124,8 +124,10 @@ A Postgres migration (036) creates `annotations`:
 | `span` | `tstzrange`, generated and stored | what `List` overlaps its window with |
 | `chart_query` | `jsonb` | the query of the chart a person wrote the note on: protojson of `shared.insights.v1.InsightQuerySpec`; null for none |
 | `version` | `bigint` not null default 0 | how many times the note was written, which its etag is |
-| `details` | `jsonb` | the details of a note of any origin `pug cron notes` writes: protojson of `TrafficSourceDetails`, `TrafficGapDetails`, `MilestoneDetails`, `PageLaunchDetails` or `CookielessShiftDetails` |
-| `group_key` | `text` | what one source's notes have in common: `referrer:<domain>` for a traffic source, `project` for a gap or a cookieless shift, `best-day` or `first-ai` for a milestone, `page:` and a digest of the path without its trailing slash for a page launch |
+| `details` | `jsonb` | the details of a note of any origin `pug cron notes` writes: protojson of `TrafficSourceDetails`, `TrafficGapDetails`, `MilestoneDetails`, `PageLaunchDetails`, `CookielessShiftDetails`, `ReleaseDetails` or `ContentLaunchDetails` |
+| `group_key` | `text` | what one source's notes have in common: `referrer:<domain>` for a traffic source, `project` for a gap or a cookieless shift, `best-day` or `first-ai` for a milestone, `page:` and a digest of the path without its trailing slash for a page launch, `content:` and a digest of the id for new content, `website:<hostname>:<date>` for a website's new versions of one day and `app:<version>` for an app's new version |
+| `client_host` | `text` not null default `''` | the host of the app that added a person's note over MCP; `''` on every other note |
+| `uri_set_by_client` | `boolean` not null default false | an app connected over MCP chose `uri` |
 
 Migration 037 adds `emoji`, `category` and `uri`, and files burst notes written
 before it in Traffic, with U+1F916 (a robot face), as the burst pass now writes them.
@@ -179,6 +181,12 @@ a migration that adds another origin lists these as well.
 Migration 043 adds one more on the same terms, `ORIGIN_COOKIELESS_SHIFT`: a server rolled back past
 043, but not past 041's release, leaves its notes out, and 043's down deletes them.
 
+Migration 045 adds `client_host` and `uri_set_by_client`, and `full_access` on `mcp_grants`. Its down
+keeps every note, and forgets which app added it and whether an app chose its link.
+
+Migration 050 adds one more origin on 043's terms, `ORIGIN_RELEASE`, and migration 051 another,
+`ORIGIN_CONTENT_LAUNCH`.
+
 Check constraints:
 - `origin` is one of the names above.
 - A burst note has `burst`, `setup_key`, `new_since_time` and an `end_time`, and no other note
@@ -202,6 +210,7 @@ Check constraints:
   its row; only a note pug wrote is soft-deleted. Only a person's note has an `author_id`.
 - An `emoji` is at most 64 bytes, a `category` is one of `Category`'s names, and a `uri` is
   empty or an https link of at most 2048 characters.
+- `annotations_client_host_person`: only a person's note has a `client_host`.
 
 Indexes:
 - `annotations_project_span_idx`: GiST on `(project_id, span)`, to find the notes overlapping a
@@ -253,6 +262,23 @@ A new package `dashboard.annotations.v1`: sign-in only, project from `x-project-
   note of an origin the server doesn't know answers `NotFound` and stays as it is. `List` leaves
   soft-deleted notes out, and there is no `Undelete` yet. The RPC's
   leading comment says all of this. With an `etag` it holds to it as `Update` does.
+- **`Compare`** takes a note and a chart, and returns the chart's figure after the note and over
+  four earlier windows as long. No two overlap, so those of a 10-day range are two weeks apart.
+  The windows, and the ones that don't count, are `Explain`'s ([findings.md](findings.md), "After
+  a note"), so a person in the dashboard and their assistant read the same numbers.
+  - The chart is a trends or segmentation chart of one event or one session metric (not entry or
+    exit pages), without a formula: a count, a sum, an average, or a session figure such as a
+    bounce rate. Each window's figure is what a segmentation of the chart answers over it, all its
+    breakdown's series together. An average or a rate of nothing has no `value`: the segmentation
+    says 0, which would read as the result. An average is also of nothing where no event has a
+    number in its property, such as in the weeks before the property was first sent.
+  - Only a count is called `usual` or not, and only a week of counts is ever left out as an odd
+    one. Both rules allow for the noise of a count, which is no measure of a rate's or a sum's.
+  - With nothing to compare, `comparison` is unset and nothing fails: that is most notes pug
+    writes, a range that goes on or lasted over 35 days, and the first day after a moment or a
+    surge. A range that is over doesn't wait that day.
+  - `annotations` are the other notes near the window, since any of them may be why the figure
+    changed.
 - The etag is a condition in each write's `WHERE` clause, so the check and the write are one
   statement. When a write changes no row, the service reads the note: missing or deleted is
   `NotFound`, a note pug wrote on `Update` is `FailedPrecondition`, and anything else is
@@ -265,13 +291,14 @@ A new package `dashboard.annotations.v1`: sign-in only, project from `x-project-
 - `text`;
 - `origin` (enum `Origin`: `ORIGIN_UNSPECIFIED`, `ORIGIN_PERSON`, `ORIGIN_BURST`,
   `ORIGIN_TRAFFIC_SOURCE`, `ORIGIN_TRAFFIC_GAP`, `ORIGIN_MILESTONE`, `ORIGIN_PAGE_LAUNCH`,
-  `ORIGIN_COOKIELESS_SHIFT`);
+  `ORIGIN_COOKIELESS_SHIFT`, `ORIGIN_RELEASE`, `ORIGIN_CONTENT_LAUNCH`);
 - the author's display name (output only). An author who never set one, as a magic-link sign-up
   leaves it, goes by the part of their email before the @, as the dashboard's member list names
   them. It is empty on a note pug wrote and once the author is deleted;
 - the oneof `details`: `burst` on a burst note, `traffic_source` on a traffic source note,
-  `traffic_gap` on a gap note, `milestone` on a milestone note, `page_launch` on a page launch note
-  and `cookieless_shift` on a cookieless shift note;
+  `traffic_gap` on a gap note, `milestone` on a milestone note, `page_launch` on a page launch note,
+  `cookieless_shift` on a cookieless shift note, `release` on a note about a new version and
+  `content_launch` on a content launch note;
 - `create_time` and `update_time`;
 - `etag` (output only), which changes on every write to the note's row. The author's display
   name, read from their account, can change without it;
@@ -308,12 +335,15 @@ and dismissing one keeps its row. So a pass stores only a value that the site or
 and that many visitors share, as a path and UTM values are, never one that describes a single
 visitor, such as a trait or a distinct id. Its `outcome` counts how many of the visitors took a next
 step, such as a signup or a purchase, within a day, how many still have time to, and how many of the
-project's visitors usually do (`notes-pass.md`, "Outcome").
+project's visitors usually do in as much time (`notes-pass.md`, "Outcome"). For a project with goals
+it counts those for each goal instead.
 
-`TrafficGapDetails` carries the usual day the fall was judged against and the distinct visitors
-over the note's span. As counted when pug first wrote the note, it also carries the distinct
-visitors in each of its first two 24 hours and in each of the 14 that end with them, and when
-the last half hour with a visitor starts.
+`TrafficGapDetails` carries the usual day the fall was judged against, and the distinct visitors
+over the note's span and on its average day. As counted when pug first wrote the note, it also
+carries the distinct visitors in each of its first two 24 hours and in each of the 14 that end with
+them, when the last half hour with a visitor starts, and the new version of the project's websites
+and apps that went out last before the fall (`common.releases.v1.Release`: a website's hostname, or an
+app's platform and version, and when pug first saw it).
 
 `MilestoneDetails` carries one kind of milestone. `BestDay` carries the distinct visitors on the
 best of the note's days and that day's start, the best day before the note's first and that day's
@@ -329,8 +359,20 @@ wrote it, and its busiest day's visitors and that day's start, of the days a pas
 more.
 
 `CookielessShiftDetails` carries the visitors of the note's day and the day after it, those of the
-days before that they were judged against, the cookieless ones among each, and how many days before
-there were, 14 at most. Each day's visitors are counted on their own, then summed.
+days before that they were judged against, the cookieless ones among each, how many days before
+there were, 14 at most, and the new version that went out last by the end of the note's day. Each
+day's visitors are counted on their own, then summed.
+
+`ReleaseDetails` carries what went out. `WebsiteRelease` carries the site's hostname and how many
+versions of it went out in the note's time. `AppRelease` carries the version's name and each platform
+it is out on, the first one first: when pug saw it out there, and how many of the platform's
+visitors had it in the 24 hours after that.
+
+`ContentLaunchDetails` carries new content's id and the event property that holds it, its name when
+15 or more of its busiest day's visitors sent one, and when it was first opened. Of that day it
+carries the start, the content's visitors, all of the app's, those of a usual day, and what the
+content's visitors did on each of the project's goals. Once the day is over it also carries how many
+others were new too and drew 15 or more.
 
 Validation stays in protovalidate:
 - the text's length;
@@ -359,8 +401,53 @@ one field is judged with the ones it keeps.
 
 A new `authz.ResourceAnnotation` (`"annotation"`). Viewers read, members manage, and admins
 inherit. Any member can edit or delete any person's note, as with dashboards. The registry entries
-are `authzspec.ProjGated`: read for `List`, and create, update and delete for the writes. The demo
-accounts act as viewers in every org, so they read notes and write none.
+are `authzspec.ProjGated`: read for `List`, and create, update and delete for the writes. `Compare`
+counts events, so it takes reading insights, as `Explain` does. The demo accounts act as viewers in
+every org, so they read notes and write none.
+
+### Over MCP
+
+Apps connected over MCP work with notes through `shared.annotations.v1`. Its `List`, `Create`,
+`Update` and `Delete` are the tools `list_annotations`, `create_annotation`, `update_annotation` and
+`delete_annotation`. Notes have one package for the dashboard and one for apps, as dashboards do, so
+what only the dashboard needs can change without changing what apps read.
+
+- **Who writes.** An app acts as the person who approved it, with their role in the project's org:
+  the note is theirs, marked with the app's host. A private key is nobody, so it can only read
+  (`authzspec.PersonProjGated`, refused with `PERSON_REQUIRED`).
+- **When.** That is up to the person: every deploy, or only what they ask for. The tools' texts say
+  so, and tell an assistant that hasn't been told to offer a note instead of adding one. A cause it
+  worked out goes in as its own conclusion, with what points to it.
+- **Which app.** `client_host` is the host of the app's client id, such as `assistant.example.com`:
+  the address pug fetched the app's metadata from, and the one the approval page named. The name an
+  app gives itself is only a claim, so no note shows it. An edit keeps the note's author and host.
+- **Its link.** A page that shows a site's icon beside a link asks for that icon as soon as it draws
+  the note, and an address an app made up can carry data out in the request alone.
+  `uri_set_by_client` marks a link an app chose, so the dashboard can leave its icon out. A person
+  who sets another link clears it. The dashboard has to leave the icon out from the release that
+  first sends `full_access` (below): until someone approves on that page, no app can write a note.
+  Rolling migration 045 back removes these links along with the mark.
+- **Changing a note** needs its latest etag, so an app can't undo a change it hasn't seen. `Update`
+  takes no mask: it replaces the fields the request sets. `end_time` and `ongoing` both say whether
+  something is over, so sending either replaces both.
+- **What apps read.** A person's note reads as it was written. The text of a note pug wrote quotes
+  what visitors sent, such as a referrer or a campaign, and an assistant would take it for pug's own
+  words. So an app gets a fixed title in its place (`PugTitle`) and the details pug kept, in fields of
+  its own.
+- **What they don't.** `chart_query`: its schema takes about 9 KB each time a tool's input or output has it.
+  `explain_change` answers with a chart anyway, so it names the note's there when it can't count it
+  ([findings.md](findings.md), "After a note"). And how many visitors the project had over the 28
+  days before a traffic source's, and how many of those took a next step: from both an assistant
+  would work out a share, and by that a surge that brought many next steps looks bad.
+- **The approval.** The first approval page said an app could read, and create and edit dashboards,
+  and couldn't change anything else. An app approved there keeps to that: a change to a note is
+  refused with `MCP_APPROVAL_OUTDATED`, which tells the assistant to have its person connect the app
+  again. A page that sends `full_access` asks for what the person can do themselves, features added
+  later included, so nobody is asked twice.
+
+A new kind of note needs a title and its details here too: `make lint` fails while a switch misses
+its origin, and `TestEveryDetailReachesAssistants` fails for a detail with no field, unless `leftOut`
+beside it says why. A field in `shared/` can never be deleted, so leave out one that may go.
 
 ### The burst pass
 
@@ -382,9 +469,11 @@ The other notes pug writes, of the origins `pug cron notes` writes, share one wr
 `WritePugNote`, the same way. In one transaction it takes an advisory lock on the project, origin
 and `group_key` (`LockPugNote`, the two-int form under a class of its own, 1886742322, beside the
 burst lock's 1886742321), and looks again for the key's note that ended at or after the episode's
-`EndedAfter`, dismissed or not. That must still be the note the pass read before it worked the
-write out (`PugNoteWrite.Live`, from `LivePugNote`, `LivePugNotes` or `LivePugNotesByKey`), at the
-`version` read, or none when it read none. Otherwise another write made, changed or dismissed a note of the key since,
+`EndedAfter`, dismissed or not. A source whose key can have two live notes sets `EndedBy` too, which
+leaves out a note that ended later: new versions do for an app. That must still be the note the pass
+read before it worked the write out (`PugNoteWrite.Live`, from `LivePugNote`, `LivePugNoteEndedBy`,
+`LivePugNotes` or `LivePugNotesByKey`), at the `version` read, or none when it read none. Otherwise
+another write made, changed or dismissed a note of the key since,
 as a pass that lost its job lock's connection can beside the next pass, and the write changes
 nothing and returns `ErrChanged`: its text and details may describe only part of the note as it is
 now, or another episode. The pass skips it, and its next pass reads the note again. When the note
@@ -392,8 +481,13 @@ is the one read, the writer extends it: the pass's span, text and details replac
 `delete_time` stays, so a dismissed note stays dismissed. The text and details describe the whole
 note, so the writer refuses a span that doesn't cover the note's. A write that would change nothing
 writes no row, so the note's etag holds. When the pass read none and none is there, it writes a new
-note. `LivePugNote`, `LivePugNotes` and `LivePugNotesByKey` read the same note without the lock:
-for one project and key, for one key of every project, or for every key of some projects.
+note. New content gets one note a day, so its writes set `OnlyIn` to the day. After the key the
+writer then locks the project's new notes of the origin too, whatever their day: a day can overlap
+another when the project's time zone changes between two passes. It answers `ErrChanged` when a note
+of the origin already starts on that day, dismissed or not. `LivePugNote`, `LivePugNotes` and
+`LivePugNotesByKey` read the same note without the lock: for one project and key, for one key of every
+project, or for every key of some projects. `LivePugNoteEndedBy` is the first of them for a write with
+an `EndedBy`.
 
 The lock keeps out neither a dismissal nor the purge job, so either can commit between that look
 and the extension. The extension's `UPDATE` therefore names the version too. When it changes no
@@ -572,10 +666,10 @@ Notes cascade from `projects` when the purge job deletes the project row. Add `a
 the Postgres table in `project-deletion.md`. Event retention doesn't apply to notes.
 
 A burst, gap or milestone note holds no visitor data: a gap note's last visitor is a half hour, with
-nothing about who came. A traffic source note and a page launch note
-can: a page's path may name a person, even though 15 or more visitors opened that page, and so may a
-source's domain, as a personal site's does. The path, the domain and a campaign's UTM values stay
-until the project is deleted, since no erasure reaches a note.
+nothing about who came. A traffic source note, a page launch note and a content launch note
+can: a page's path may name a person, even though 15 or more visitors opened that page, and so may
+content's id or name and a source's domain, as a personal site's does. The path, the id, the name, the
+domain and a campaign's UTM values stay until the project is deleted, since no erasure reaches a note.
 
 A person's note can hold visitor data too, in its chart query: a chart filtered on
 a person's distinct id or external id names them. Data-subject erasure's freeze clears
@@ -592,6 +686,8 @@ Erasure doesn't reach:
 - a traffic source note's domain, landing page path and UTM values, in its details or its text, and
   the domain in its group key;
 - a page launch note's path, in its details or its text, and the digest of it in its group key;
+- a content launch note's id and name, in its details or its text, and the digest of the id in its
+  group key;
 - a filter matching part of an identifier, such as a `contains` or prefix filter;
 - a person's name or id typed into a note's text, which is the writer's, as a dashboard's name is;
 - a value that identifies the person but isn't one of the request's identifiers, such as an email

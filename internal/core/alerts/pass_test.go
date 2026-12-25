@@ -19,6 +19,7 @@ import (
 	coreauth "github.com/pug-sh/pug/internal/core/auth"
 	coreemail "github.com/pug-sh/pug/internal/core/email"
 	commonannotationsv1 "github.com/pug-sh/pug/internal/gen/proto/common/annotations/v1"
+	commonreleasesv1 "github.com/pug-sh/pug/internal/gen/proto/common/releases/v1"
 	annotationsv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1"
 )
 
@@ -26,14 +27,17 @@ import (
 var start = time.Date(2026, 5, 4, 10, 0, 0, 0, time.UTC)
 
 var enabled = PassConfig{
-	Enabled:          true,
+	Sends:            Kinds{TrafficGap: true, TrafficSource: true, WeekSummary: true},
 	APIBaseURL:       "https://api.example.com",
 	DashboardBaseURL: "https://app.example.com",
 }
 
+// mail is one send, with the alert of its kind.
 type mail struct {
 	to    string
 	alert coreemail.TrafficGapAlert
+	surge coreemail.TrafficSourceAlert
+	week  coreemail.WeekSummary
 	key   string
 }
 
@@ -44,14 +48,26 @@ type fakeMailer struct {
 }
 
 func (m *fakeMailer) SendTrafficGap(ctx context.Context, to string, a coreemail.TrafficGapAlert, key string) error {
-	m.mails = append(m.mails, mail{to: to, alert: a, key: key})
+	return m.send(ctx, mail{to: to, alert: a, key: key})
+}
+
+func (m *fakeMailer) SendTrafficSource(ctx context.Context, to string, a coreemail.TrafficSourceAlert, key string) error {
+	return m.send(ctx, mail{to: to, surge: a, key: key})
+}
+
+func (m *fakeMailer) SendWeekSummary(ctx context.Context, to string, a coreemail.WeekSummary, key string) error {
+	return m.send(ctx, mail{to: to, week: a, key: key})
+}
+
+func (m *fakeMailer) send(ctx context.Context, sent mail) error {
+	m.mails = append(m.mails, sent)
 	if _, ok := ctx.Deadline(); !ok {
 		return errors.New("a provider that hangs would hold up the pass")
 	}
 	if m.fail == nil {
 		return nil
 	}
-	return m.fail(to)
+	return m.fail(sent.to)
 }
 
 func (m *fakeMailer) recipients() string {
@@ -80,8 +96,12 @@ func gapDetails(visitors int64) *annotationsv1.TrafficGapDetails {
 		FirstWindowVisitorCount:  proto.Int64(3),
 		SecondWindowVisitorCount: proto.Int64(0),
 		VisitorCount:             proto.Int64(visitors),
+		AverageDailyVisitors:     proto.Float64(float64(visitors) / 2),
 		DailyVisitorCounts:       []int64{58, 61, 60, 3, 0},
 		LastVisitorTime:          timestamppb.New(lastVisitor),
+		LastRelease: commonreleasesv1.Release_builder{
+			Hostname: proto.String("example.com"), ReleaseTime: timestamppb.New(lastVisitor.Add(-10 * time.Minute)),
+		}.Build(),
 	}.Build()
 }
 
@@ -131,23 +151,8 @@ func (f *fixture) extendGapNote(t *testing.T, project string, end time.Time) {
 // wantEmails checks each stored email as "name state tries", by name.
 func (f *fixture) wantEmails(t *testing.T, want ...string) {
 	t.Helper()
-	rows, err := f.pg.Query(t.Context(), `select c.display_name || ' ' || e.state || ' ' || e.attempt_count
-		from alert_emails e join customers c on c.id = e.customer_id order by c.display_name`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var got []string
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, s)
-	}
-	if rows.Err() != nil || strings.Join(got, ", ") != strings.Join(want, ", ") {
-		t.Fatalf("emails: %v (%v), want %v", got, rows.Err(), want)
-	}
+	f.wantRows(t, `select c.display_name || ' ' || e.state || ' ' || e.attempt_count
+		from alert_emails e join customers c on c.id = e.customer_id order by c.display_name`, want...)
 }
 
 // reason is the only stored email's error, "" for none.
@@ -345,7 +350,7 @@ func TestPassStopsWhenNoLongerWanted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := f.svc.Unsubscribe(t.Context(), link.Query().Get("token")); err != nil {
+			if _, err := f.svc.Unsubscribe(t.Context(), link.Query().Get("token"), false); err != nil {
 				t.Fatal(err)
 			}
 		}, 5 * time.Minute},
@@ -478,20 +483,28 @@ func TestPassDisabledOnlyLogs(t *testing.T) {
 	f := newFixture(t)
 	f.person(t, "ann", admin)
 	f.person(t, "mel", member)
-	f.person(t, "vic", viewer)
-	note := f.gapNote(t, f.project, start.Add(-time.Minute))
+	f.choose(t, f.person(t, "vic", viewer), WeekSummary, true)
+	gap := f.gapNote(t, f.project, start.Add(-time.Minute))
+	surge := f.surge(t, hackerNews, 27, start.Add(-time.Hour), start)
+	smaller := f.surge(t, reddit, 20, start.Add(-time.Hour), start)
+	week := f.week(t, f.project, start.Add(-time.Minute), false)
 
 	var logs bytes.Buffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(old)
 	res, err := f.svc.Pass(t.Context(), nil, PassConfig{DashboardBaseURL: enabled.DashboardBaseURL}, start)
-	if err != nil || res != (Result{Notes: 1}) {
+	if err != nil || res != (Result{Notes: 3, Weeks: 1, Held: 1}) {
 		t.Fatalf("Pass = %+v, %v", res, err)
 	}
 	f.wantEmails(t)
-	if got := logs.String(); !strings.Contains(got, "annotation_id="+note) || !strings.Contains(got, "people=2") {
-		t.Fatalf("the log doesn't say who would be emailed about what:\n%s", got)
+	if got := logs.String(); strings.Contains(got, smaller) {
+		t.Errorf("the log says that people would be emailed about a surge that is held back:\n%s", got)
+	}
+	for subject, people := range map[string]int{"annotation_id=" + gap: 2, "annotation_id=" + surge: 2, "week_summary_id=" + week: 1} {
+		if got := logs.String(); !strings.Contains(got, fmt.Sprintf("%s project_id=%s people=%d\n", subject, f.project, people)) {
+			t.Errorf("the log doesn't say that %d would be emailed about %s:\n%s", people, subject, got)
+		}
 	}
 }
 
@@ -518,6 +531,8 @@ func TestPassAlert(t *testing.T) {
 		DailyVisitorCounts:      []int64{58, 61, 60, 3, 0},
 		FirstDay:                start.Add(-time.Minute).AddDate(0, 0, -5),
 		LastVisitorTime:         lastVisitor,
+		ReleaseName:             "example.com",
+		ReleaseTime:             lastVisitor.Add(-10 * time.Minute),
 		ChartURL: fmt.Sprintf("https://app.example.com/p/%s/overview?tf=%d&tt=%d&gr=3&note=%s",
 			f.project, start.AddDate(0, 0, -30).UnixMilli(), start.UnixMilli(), note),
 		UnsubscribeURL: "https://api.example.com/alerts/unsubscribe?token=" + token,
@@ -526,7 +541,9 @@ func TestPassAlert(t *testing.T) {
 	if diff := cmp.Diff(want, got.alert); diff != "" || got.to != "ann@example.com" {
 		t.Fatalf("sent to %s (-want +got):\n%s", got.to, diff)
 	}
-	for name, at := range map[string]time.Time{"the first day": got.alert.FirstDay, "the last visitor": got.alert.LastVisitorTime} {
+	for name, at := range map[string]time.Time{
+		"the first day": got.alert.FirstDay, "the last visitor": got.alert.LastVisitorTime, "the version": got.alert.ReleaseTime,
+	} {
 		if zone := at.Location().String(); zone != "Asia/Kolkata" {
 			t.Errorf("%s is in %s, not the project's zone", name, zone)
 		}
@@ -538,13 +555,30 @@ func TestPassAlertWithoutDays(t *testing.T) {
 	f := newFixture(t)
 	f.person(t, "ann", member)
 	note := f.gapNote(t, f.project, start.Add(-time.Minute))
-	f.exec(t, "update annotations set details = details - 'dailyVisitorCounts' - 'lastVisitorTime' where id = $1", note)
+	f.exec(t, "update annotations set details = details - 'dailyVisitorCounts' - 'lastVisitorTime' - 'lastRelease' where id = $1", note)
 	var m fakeMailer
 	if res, err := f.pass(t, &m, 0); err != nil || res.Sent != 1 {
 		t.Fatalf("Pass = %+v, %v, want one sent", res, err)
 	}
 	if a := m.mails[0].alert; len(a.DailyVisitorCounts) != 0 || !a.LastVisitorTime.IsZero() {
 		t.Errorf("days %v and last visitor %s, want neither", a.DailyVisitorCounts, a.LastVisitorTime)
+	} else if a.ReleaseName != "" || !a.ReleaseTime.IsZero() {
+		t.Errorf("version %q at %s, want none", a.ReleaseName, a.ReleaseTime)
+	}
+}
+
+func TestPassAlertNamesAnAppsVersion(t *testing.T) {
+	f := newFixture(t)
+	f.person(t, "ann", member)
+	note := f.gapNote(t, f.project, start.Add(-time.Minute))
+	f.exec(t, `update annotations set details = jsonb_set(details, '{lastRelease}',
+		'{"platform": "ios", "version": "2.4.0", "releaseTime": "2026-12-19T09:30:00Z"}') where id = $1`, note)
+	var m fakeMailer
+	if res, err := f.pass(t, &m, 0); err != nil || res.Sent != 1 {
+		t.Fatalf("Pass = %+v, %v, want one sent", res, err)
+	}
+	if got := m.mails[0].alert.ReleaseName; got != "2.4.0 on iOS" {
+		t.Errorf("version = %q, want 2.4.0 on iOS", got)
 	}
 }
 

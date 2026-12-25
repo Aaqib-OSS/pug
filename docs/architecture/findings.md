@@ -1,24 +1,29 @@
 # Findings: "Why did this move?"
 
 `shared.findings.v1.FindingsService/Explain` takes one event's chart and the
-part of it that moved, and says what moved: the same window in up to 4 earlier
-weeks, and how much of the change each country, OS, page and so on accounts for.
+part of it that moved, or a note, and says what moved: the same window in up to 4
+earlier weeks, and how much of the change each country, OS, page and so on
+accounts for.
 Scripts call it with a private API key, and assistants through the MCP tool
 `explain_change`. The dashboard doesn't call it yet; it will, with a session.
 
-It reports what the counts show and never a cause. Nothing is stored: each call
-counts again, though for a minute ClickHouse's query cache can answer the same
-count, so a repeat may not yet hold events that came since.
+It reports what the counts show and never a cause. Finding the cause from there
+is the assistant's part, and the tool's text asks for it. Nothing is stored: each
+call counts again, though for a minute ClickHouse's query cache can answer the
+same count, so a repeat may not yet hold events that came since.
+
+`SummarizeWeek` says [how a whole week went](#how-a-week-went) from the same counts.
 
 - `internal/core/findings` decides what the counts mean: which weeks to compare
   with, whether the count is unusual, which value stands out, which notes are
   near, and what might explain it.
 - `internal/core/insights/windows.go` does the counting.
 
-It explains the count of one event (`AGGREGATION_TYPE_TOTAL`, trends or
-segmentation), with the chart's own filters and its bot and cookieless settings.
-It doesn't explain unique users, ratios, sessions, sums of a property or
-funnels.
+It explains one event of a trends or segmentation chart, with the chart's own
+filters and its bot and cookieless settings: how often it happened
+(`AGGREGATION_TYPE_TOTAL`), or how many people did it
+(`AGGREGATION_TYPE_UNIQUE_USERS`). It doesn't explain ratios, sessions, sums of
+a property or funnels.
 
 ## The windows
 
@@ -30,13 +35,17 @@ of 35 days.
 
 - Weeks are counted in the project's time zone, so "Tuesday, 9 to 10" stays 9 to
   10 when the clocks change in between.
+- A window that starts at midnight is set against ones that start with their day,
+  also where the clocks skipped that midnight or showed it twice.
 - A window that ends in an hour the clocks skipped that week keeps its length.
   A week the clocks changed in can still come out an hour short, since it ends
   where the newer window starts: no two overlap.
 - A week the clocks went back in is an hour longer. By the minute or the hour,
-  that can take it past the 6 hours or 14 days that Insights reads, so its
-  evidence takes two queries that meet on a half hour. Meeting there keeps the
-  rollup's reads the same as one query's.
+  that can take it past the 6 hours or 14 days that Insights reads. Its evidence
+  then takes two queries for events, added up, that meet on a half hour: meeting
+  there keeps the rollup's reads the same as one query's. People can't be added,
+  since someone can be in both parts. Theirs is one segmentation by the day,
+  which takes the whole window and has no buckets to count anyone in twice.
 - A window that isn't over is cut at now, and the earlier ones at the same local
   time. Half an hour against whole hours would always show a drop. The window
   still counts as its bar does, which on the 30-minute rollup reads to the end
@@ -47,6 +56,45 @@ of 35 days.
   nothing new was stored.
 - `filling` is true until 3 hours after the window's end, while phones that were
   offline can still send events for it.
+
+## After a note
+
+`annotation_id`, in place of `time_range`, asks what changed after a note. The
+note decides the window, and the rest is as above:
+
+- **A moment:** the 7 days after it, local ones, or the whole hours since it when
+  fewer have passed. Before a day has passed there is no answer, since a few
+  hours say little.
+- **A range that is over:** the range itself, up to 35 days. One of under a
+  minute counts as a moment.
+- **A traffic source's surge:** the same days as after a moment, from the surge's
+  end. The note tells of the surge, so what is left to ask is whether anyone
+  stayed.
+- **A new version:** the same days, from the moment pug saw it out. For a website
+  that shipped several times that day it is the last of them, and for an app the
+  first platform.
+
+A surge must not end up in its own baseline, so its weeks are ones that were
+over when it began. After a whole week those are the four right before it: a
+whole week holds each weekday once, whichever it starts on. Until then they are
+the same hours of earlier weeks, so that no Tuesday is set against a Sunday.
+
+The other notes pug writes are refused. A burst, a gap and a cookieless shift say
+that the counts around them can't be trusted, and a milestone or a new page is
+above the weeks before it by definition.
+
+The chart is counted by the day. Without a `spec` it is the one the note was
+written on, all its series together. If there is none, or Explain can't count
+it, it is the project's visitors as the Overview counts them: the people who saw
+a page, or a screen where a project has more of those, cookieless ones included.
+
+The answer names its windows, so an assistant can ask Insights about the same
+ones for a figure Explain doesn't count, such as a bounce rate. When the note was
+written on a chart like that, `note_spec` is that chart: `list_annotations`
+doesn't say which one a note is on, so the assistant would know only of the
+visitors. The dashboard asks `Compare` instead
+([annotations.md](annotations.md#api)), which takes the same windows and any
+chart of one figure.
 
 ## The numbers are the chart's
 
@@ -62,8 +110,8 @@ out of the baseline.
 
 Explain makes two counts:
 
-1. `CountWindows` counts the event in each window, which decides the weeks to
-   compare with.
+1. `CountWindows` counts the event, or its people, in each window, which decides
+   the weeks to compare with.
 2. `CountDimensions` then counts the window against those weeks by each of the 20
    properties the event rollups hold, and returns each one's values that moved
    most, its largest, and those furthest from moving as the whole did, by the
@@ -72,10 +120,26 @@ Explain makes two counts:
 `CountDimensions` reads each table once, and a conditional sum tells the
 window's rows from the rest. An aggregation per window would keep each value up
 to five times over: on three million distinct paths it took four times as long
-and half as much memory again.
+and half as much memory again. People need one all the same (below).
 
 Each property's listed values and `other` add up to the event's count, since all
 of them come from one read.
+
+**People.** On a chart of unique users, a finding has `user_count` where it has
+`event_count` on one of events. Every row of the rollups holds the state of a
+`uniq` over its people beside its count. The states of a window's half hours and
+of its partial buckets merge into one number, so someone in several of them
+counts once. That changes three things:
+
+- **Values don't add up.** Someone who saw two pages is in the count of both, so
+  there is no `other`, and no `change_share`. One value still splits people into
+  those who have it and the rest, so its own part of the change is a fact.
+- **Each week counts its own people.** Someone who came in two of the weeks before
+  is in both weeks' counts, so `CountDimensions` groups by window before it adds
+  the weeks up.
+- **A finding over several bars can have fewer people than its bars added up,**
+  since someone who came on two days is in two bars and once in the finding. It is
+  the span's segmentation total.
 
 **One series of a breakdown.** A rollup row holds one property, so nothing in it
 says how iOS splits by country. The total is still the bar's, from the
@@ -113,6 +177,22 @@ is counted against 4 weeks.
 | a week, one series | rollup, then `events` | 23 to 27 ms | 866 to 945 ms | 261 MB |
 | a week, every event | `events` | 71 to 90 ms | 2.3 to 2.6 s | 473 MB |
 
+**People take about ten times as long as events,** because each value's people in
+each half hour are a state to merge, not a number to add. The time follows the
+rows of the rollup: how many values have visitors in each half hour, and not how
+many events they send. These are medians of `CountDimensions` from the rollup,
+both kinds timed in one run on 4 cores of a busy machine, so its events took up to
+three times as long as in the table above.
+
+| Project | Window | Events | People | Memory for people |
+|---|---|---|---|---|
+| the first one above | an hour | 57 ms | 0.8 s | 558 MB |
+| | a day | 311 ms | 2.7 s | 620 MB |
+| | a week | 916 ms | 9.3 s | 929 MB |
+| one with a ninth of its rows | an hour | 30 ms | 0.3 s | 144 MB |
+| | a day | 37 ms | 0.4 s | 191 MB |
+| | a week | 70 ms | 1 s | 286 MB |
+
 ## Which weeks count
 
 The answer lists every earlier window with its count, and says why one is left
@@ -133,10 +213,11 @@ only weeks that start after it count.
 
 **`EXCLUSION_NOTE`.** An incident note, or one pug wrote of a burst, a traffic
 source or a gap, that covers at least a tenth of a week's window leaves it out, with
-the note's `annotation_id`. A milestone or a page launch note never does: a project
+the note's `annotation_id`. A milestone, a page launch or a content launch note never does: a project
 that grows has one in most weeks, and would lose its baseline to them. Nor does a
 cookieless shift's: a shift lasts, so the weeks either side of its note differ as
-much as the note's own. A point covers nothing, and an ongoing note covers
+much as the note's own. Nor does a new version's, which says nothing about the
+traffic. A point covers nothing, and an ongoing note covers
 everything after its start. The rule
 runs after the one above, so a week from before the first day stays
 `EXCLUSION_NO_DATA_YET`, with no `annotation_id`, even where a note covers it.
@@ -178,15 +259,19 @@ more. A client should say it first, since there may be nothing to explain.
 ## What stands out
 
 Properties are ordered by how far their values are from moving as the whole did,
-in events: a value's count, less the event's count times the value's part of the
-baseline. Say the event fell from 5,000 to 4,000, and iOS from 2,400 to 1,600.
-Moving as the whole did, iOS would have 1,920, so it is 320 off. The event's
-counts there are the first count's, which picked the values, so an event that
-came in between the two counts is in the totals alone.
+in events or people: a value's count, less the event's count times the value's
+part of the baseline. Say the event fell from 5,000 to 4,000, and iOS from 2,400
+to 1,600. Moving as the whole did, iOS would have 1,920, so it is 320 off. The
+event's counts there are the first count's, which picked the values, so an event
+that came in between the two counts is in the totals alone.
 
 A share of the change can't rank them. It means nothing when the whole barely
 moved, or when values moved against each other, and a hostname that every event
 has would always come first with all of it.
+
+`$browserVersion`, `$osVersion` and `$screenSize` come after the other properties
+and never lead. An update moves nearly everyone from one version to the next, so
+one of them is often furthest off, and it says little about what happened.
 
 `lead` is the value furthest off, from all three lists: one that stayed flat
 while the rest doubled moved least and may be small, so only the third holds it.
@@ -207,12 +292,39 @@ that, never what the pass saw, since API keys and assistants read findings too. 
 text is what the pass saw, so its title is fixed by origin: "Likely automated
 traffic" for a burst, "Traffic from one source" for a traffic source, "Visitors
 far below usual" for a gap, "A milestone" for a milestone, "A new page drew many
-visitors" for a page launch, and "Cookieless share shifted" for a cookieless shift.
+visitors" for a page launch, "New content drew many visitors" for new content in an
+app, "Cookieless share shifted" for a cookieless shift, and "A new version went out"
+for a new version of a website or an app.
 Explain reads the notes from the oldest baseline window on, for the rule above, in
 one paged read beside the counts.
 
 A note can't say when a change began inside the window, so nothing says "began 40
 minutes after": only how far each note is from the window's start.
+
+## New versions near it
+
+`releases` lists the new versions of the project's websites and apps
+([releases.md](releases.md)) that pug first saw from 24 hours before the window to
+its end, at most 20, the nearest to its start first. Each has its website's
+hostname, or its app's platform and version, and the two times it went out
+between. `annotation_id` is the note pug wrote about it, which `nearby` can list
+too. Some have none: an app's alphas and betas, and the versions of a website or an
+app that gets new ones often ([notes-pass.md](notes-pass.md#new-versions)). Those
+can cause a change as well, so an assistant is told of them here.
+
+A version whose note someone deleted isn't listed, since they don't want to see it.
+An app's note names each platform that got the version, so deleting it leaves out
+those platforms alone. A website's note has the version in its span. Its key says a
+day in the zone the project had when pug wrote it, which can have changed, so
+Explain asks for the keys of the version's UTC date and of the days before and
+after. After such a change a version can be in two notes, and then one that is still
+on the charts counts.
+
+Explain reads the versions once the counts are in, and then their notes: two small
+Postgres reads. When one of them fails, so does the call, since an answer without
+the versions would read as if there were none. A server with
+`PUG_RELEASE_NOTES_ENABLED` off, the default, names none. `SummarizeWeek` doesn't
+read them.
 
 ## What might explain it
 
@@ -234,9 +346,134 @@ true or unset.
   the drop: it started 3 hours before this window." A note inside the window,
   with nothing in the numbers to tie it to, gets none.
 
-Counts are whole events, an empty value reads "not set", and a note without an
-emoji starts with its title. Each sentence says "may explain": it is a guess that
-fits the numbers, never a cause, and the proto comment tells assistants so.
+New versions go out instead of starting, and only about then: their note starts
+at pug's last read before the first of them. "A new version may explain the drop:
+it went out about 40 minutes before this window." or "New versions (the first
+went out about 11 hours before this window) may explain the drop: ...".
+
+A new version without a note gets no sentence either.
+
+Counts are whole events, or users on a chart of them, an empty value reads "not
+set", and a note without an emoji starts with its title. Each sentence says "may
+explain": it is a guess that fits the numbers, which the proto comment tells
+assistants to check.
+
+## How a week went
+
+`SummarizeWeek`, which assistants call as `summarize_week`, sums up a week from
+Monday to Sunday in the project's time zone: the last whole one, or the one that
+holds `date`. It refuses one that isn't over.
+
+`internal/core/weeksummary` asks the services behind the charts, the notes and
+the Tracking health page, so whoever looks further finds the same numbers:
+
+- **Visitors** are Explain's finding about the project's visitors over the week,
+  with each day's count beside it, and how many of them look automated. Those of the
+  weeks before are taken out of the usual number, which Explain's has in it (below).
+- **Goals** are the same finding about the people who reached each one. It leaves
+  out the read of which values moved, which takes longest and which a goal doesn't
+  show. A goal whose event has too many rows to read has no count, and can't make
+  the week stand out.
+- **Stopped events** are tracking health's: those that counted as stopped when the
+  week ended and not yet when it began, at most 20. An event that few people send
+  has to be silent for longer to count, so it can have been last sent before the
+  week. One that had stopped before, came back and stopped again counts too, since
+  that stop is the week's. One that people sent again within two days after the
+  week doesn't, since it only took a break. Each names the new version that went
+  out last before it ([releases.md](releases.md#the-version-before-a-fall)).
+- **Notes** are the ones on the project's charts. A source's counts all of its
+  surge, which can go over the week's edge, so `worked_sources` has how many
+  visitors each sent in this week, counted as the note counts them. New content's
+  counts the app's visitors on one day. Where the week's number is a website's, they
+  aren't a part of it.
+
+### What makes a week stand out
+
+`quiet` is false when one of these is true:
+
+- Visitors, or the people who reached a goal, are outside their usual range.
+- Fewer visitors than usual are left without those who look automated (below).
+- An event stopped while people kept visiting.
+- A source stood out: its surge lies whole in the week, or the week's part of it is
+  big enough for the surge email, at least a fifth of the project's usual day
+  ([alerts.md](alerts.md#which-surges)). A smaller part is told last.
+- Pug wrote a note that week about a new page, new content in an app, a milestone or
+  a fall.
+
+Of the week's best days only the best is told, and only when the chart agrees: when
+it had no more visitors than the week, and at most twice as many as the chart shows
+on that day. A best day counts everyone who sent an event, such as a server's, and
+the chart those who saw a page. Where nobody saw one in the week or the 4 before,
+there is no chart to disagree, and the day is told.
+
+An incident that a person wrote down is in `went_wrong`, but it is no news to the
+team, so it doesn't count. Notes about a burst or a cookieless shift are left out:
+they say that a count can't be trusted, not how the week went. So are notes about
+a new version, which is only what someone did.
+
+A usual number needs two earlier weeks that count, and `usual` also needs 50
+visitors who don't look automated, in the week or in one of those. With fewer, a few
+people more or less would make a week stand out.
+
+### Visitors who look automated
+
+A burst note says that a crowd of new visitors looked automated
+([annotations.md](annotations.md)). The charts count them, so `visitor_count` does
+too, and `automated_visitor_count` says how many they are. It leaves out a burst that
+goes over the week's edge, since the note doesn't say how many came on each side. An
+app's screen views have no bursts.
+
+- **The usual number of visitors never has them in**, or an ordinary week after some
+  would look bad. An earlier week in which pug can't tell how many there were doesn't
+  count, such as one whose edge a burst goes over. For a goal about page views that is
+  one with any burst, since nobody knows how many of them reached it. A burst makes no
+  difference to any other goal, since its note only says that they saw pages.
+- **`usual` is set only when this week's make no difference**: when the count is on
+  the same side of its usual range without them. A burst over the week's edge counts
+  in full here, where it can only leave `usual` unset.
+- **A fall that they hide still makes the week stand out.** Where they are why `usual`
+  is unset, `fewer_without_automated` says that those who are left were fewer than
+  usual. A burst over the week's edge isn't taken off here, so fewer is certain.
+- **A source is left out** when at least half as many visitors as it sent in the
+  week came with a referrer in the bursts of the same time, the surge email's rule.
+- **A new page is left out** by the same rule, against everyone in the bursts while
+  its note ran. The note stays on the chart. What else moved doesn't name the page
+  either, in that week or the four after, when its usual number would be theirs.
+- **What else moved** names a value only when it is on the same side of its usual
+  range without as many visitors as came in the week's bursts, and beside a usual
+  number without as many as came in an average earlier week's. For a source, only
+  those who came with a referrer matter. A note doesn't say what they saw or where
+  they came from, so a real move beside a large burst goes untold. The usual number
+  shown is Explain's.
+
+### Which week a note belongs to
+
+| Note | Its week |
+|---|---|
+| A source, a fall or an incident | every one that holds a part of it |
+| A new page, new content or a best day | the one with its busiest day |
+| The first visitors from AI assistants | the one they came in |
+
+So a fall that lasts is in `went_wrong` each week. It makes only one of them stand
+out: the one that holds the 48th hour after its start, when pug can first write
+its note.
+
+### What else moved
+
+`changes` names at most one source, one page and one country, each the furthest
+from its usual number of those outside their usual range. That range is drawn
+around the mean of the earlier weeks, since a finding doesn't count a value week
+by week. Each is looked for among the 50 values of its property that moved
+furthest: Explain lists only 5, and a few large countries can fill those in an
+ordinary week. A value isn't named when:
+
+- fewer than 15 visitors share it, in the week and usually, so that a summary
+  never tells of one person. `steady_values` leaves those out too;
+- a note in `worked` already names it, for a page with or without a last slash;
+- it isn't a name. An empty one says only that the property wasn't sent. Anyone can
+  send any other, so each is cleaned as the notes clean theirs
+  (`notes.CleanValue`), which leaves nothing of one with `://` in it, and a source
+  has to be a domain.
 
 ## What counts can't tell
 

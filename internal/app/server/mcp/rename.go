@@ -9,11 +9,14 @@ import (
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	activityv1mcp "github.com/pug-sh/pug/internal/gen/proto/shared/activity/v1/activityv1mcp"
+	"github.com/pug-sh/pug/internal/gen/proto/shared/annotations/v1/sharedannotationsv1mcp"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/dashboards/v1/shareddashboardsv1mcp"
 	findingsv1mcp "github.com/pug-sh/pug/internal/gen/proto/shared/findings/v1/findingsv1mcp"
+	"github.com/pug-sh/pug/internal/gen/proto/shared/goals/v1/goalsv1mcp"
 	insightsv1mcp "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1/insightsv1mcp"
 	profilesv1mcp "github.com/pug-sh/pug/internal/gen/proto/shared/profiles/v1/profilesv1mcp"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/projects/v1/sharedprojectsv1mcp"
+	"github.com/pug-sh/pug/internal/gen/proto/shared/trackinghealth/v1/sharedtrackinghealthv1mcp"
 	mcpruntime "github.com/redpanda-data/protoc-gen-go-mcp/pkg/runtime"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -56,7 +59,7 @@ func (d toolDisposition) exposed() bool { return d.curated != "" }
 // all rejected at server startup by renamer/checkComplete.
 //
 // Hidden tools are filtered out before registration (see keepTool) AND rejected by
-// the renamer if a filter regression ever let one through — so the GDPR erasure
+// the renamer if a filter regression ever let one through, so the GDPR erasure
 // RPCs cannot reach an LLM agent even if the filter breaks.
 //
 // expose marks a tool read-only, so Claude runs it without asking: a tool that
@@ -70,6 +73,23 @@ var toolPolicy = map[string]toolDisposition{
 	shareddashboardsv1mcp.DashboardsService_GetTool.Name:    expose("get_dashboard", "Get dashboard"),
 	shareddashboardsv1mcp.DashboardsService_UpsertTool.Name: exposeWrite("upsert_dashboard", "Create or update dashboard"),
 
+	// annotations
+	sharedannotationsv1mcp.AnnotationsService_ListTool.Name:   expose("list_annotations", "List chart notes"),
+	sharedannotationsv1mcp.AnnotationsService_CreateTool.Name: exposeWrite("create_annotation", "Add a chart note"),
+	sharedannotationsv1mcp.AnnotationsService_UpdateTool.Name: exposeWrite("update_annotation", "Edit a chart note"),
+	sharedannotationsv1mcp.AnnotationsService_DeleteTool.Name: exposeWrite("delete_annotation", "Delete a chart note"),
+
+	// goals
+	goalsv1mcp.GoalsService_ListTool.Name:    expose("list_goals", "List goals"),
+	goalsv1mcp.GoalsService_SuggestTool.Name: expose("suggest_goals", "Suggest goals"),
+	goalsv1mcp.GoalsService_PreviewTool.Name: expose("preview_goal", "Count a possible goal"),
+	goalsv1mcp.GoalsService_CreateTool.Name:  exposeWrite("create_goal", "Set a goal"),
+	goalsv1mcp.GoalsService_UpdateTool.Name:  exposeWrite("update_goal", "Change a goal"),
+	goalsv1mcp.GoalsService_DeleteTool.Name:  exposeWrite("delete_goal", "Remove a goal"),
+
+	// tracking health
+	sharedtrackinghealthv1mcp.TrackingHealthService_GetTrackingHealthTool.Name: expose("check_tracking_health", "Check tracking health"),
+
 	// insights
 	insightsv1mcp.InsightsService_QueryTool.Name:             expose("query_insights", "Query insights"),
 	insightsv1mcp.InsightsService_GetFilterSchemaTool.Name:   expose("get_insights_filter_schema", "Get insights filter schema"),
@@ -78,7 +98,8 @@ var toolPolicy = map[string]toolDisposition{
 		"the segmentation drill-down insight is still WIP; served as a Connect RPC but kept off the tool surface until it is live"),
 
 	// findings
-	findingsv1mcp.FindingsService_ExplainTool.Name: expose("explain_change", "Explain a change"),
+	findingsv1mcp.FindingsService_ExplainTool.Name:       expose("explain_change", "Explain a change"),
+	findingsv1mcp.FindingsService_SummarizeWeekTool.Name: expose("summarize_week", "Sum up a week"),
 
 	// activity
 	activityv1mcp.ActivityService_GetActivityFeedTool.Name:    expose("get_activity_feed", "Get activity feed"),
@@ -132,7 +153,7 @@ type renamer struct {
 
 // registerRenamed runs register against a rename-wrapping MCPServer and returns
 // the accumulated drift error. The *renamer never escapes this function, so a
-// caller CANNOT register tools and then forget the completeness check — which
+// caller CANNOT register tools and then forget the completeness check, which
 // would silently drop every tool the policy does not name (AddTool returns without
 // registering) and boot a green server with a hole in its tool surface.
 func registerRenamed(inner toolServer, register func(mcpruntime.MCPServer)) error {
@@ -235,7 +256,7 @@ func sdkHandler(handler mcpruntime.ToolHandler) gomcp.ToolHandler {
 // checkComplete reports any exposed policy entry that no generated tool matched (a
 // stale row, left behind after an RPC is removed upstream), plus every error
 // AddTool accumulated. Hidden entries are never registered by design, so they are
-// exempt from the staleness check — a hidden row that goes stale is caught at
+// exempt from the staleness check: a hidden row that goes stale is caught at
 // compile time instead, since the keys are the generated Tool vars.
 func (r *renamer) checkComplete() error {
 	if len(r.errs) > 0 {

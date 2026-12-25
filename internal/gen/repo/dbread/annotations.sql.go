@@ -12,7 +12,7 @@ import (
 )
 
 const getAnnotation = `-- name: GetAnnotation :one
-select a.id, a.start_time, a.end_time, a.ongoing, a.text, a.origin, a.burst, a.details, a.emoji, a.category, a.uri, a.chart_query, a.version, a.create_time, a.update_time,
+select a.id, a.start_time, a.end_time, a.ongoing, a.text, a.origin, a.burst, a.details, a.emoji, a.category, a.uri, a.chart_query, a.client_host, a.uri_set_by_client, a.version, a.create_time, a.update_time,
   coalesce(nullif(c.display_name, ''), split_part(c.email, '@', 1), '')::text as author_display_name
 from annotations a
 left join customers c on c.id = a.author_id
@@ -37,6 +37,8 @@ type GetAnnotationRow struct {
 	Category          string
 	Uri               string
 	ChartQuery        []byte
+	ClientHost        string
+	UriSetByClient    bool
 	Version           int64
 	CreateTime        pgtype.Timestamptz
 	UpdateTime        pgtype.Timestamptz
@@ -59,6 +61,8 @@ func (q *Queries) GetAnnotation(ctx context.Context, arg GetAnnotationParams) (G
 		&i.Category,
 		&i.Uri,
 		&i.ChartQuery,
+		&i.ClientHost,
+		&i.UriSetByClient,
 		&i.Version,
 		&i.CreateTime,
 		&i.UpdateTime,
@@ -119,6 +123,7 @@ where project_id = $1
   and origin = $2
   and group_key = $3::text
   and end_time >= $4
+  and end_time <= coalesce($5::timestamptz, 'infinity')
 order by end_time desc, id desc
 limit 1
 `
@@ -128,6 +133,7 @@ type GetLivePugAnnotationParams struct {
 	Origin     string
 	GroupKey   string
 	EndedAfter pgtype.Timestamptz
+	EndedBy    pgtype.Timestamptz
 }
 
 type GetLivePugAnnotationRow struct {
@@ -138,15 +144,16 @@ type GetLivePugAnnotationRow struct {
 	Version   int64
 }
 
-// The latest note of an origin and key that ended at or after ended_after, dismissed or not, through
-// annotations_group_idx. A pass extends it, instead of writing the episode again, if it is still at
-// the version read.
+// The latest note of an origin and key that ended at or after ended_after, and at or before ended_by
+// unless that is null, dismissed or not, through annotations_group_idx. A pass extends it, instead of
+// writing the episode again, if it is still at the version read.
 func (q *Queries) GetLivePugAnnotation(ctx context.Context, arg GetLivePugAnnotationParams) (GetLivePugAnnotationRow, error) {
 	row := q.db.QueryRow(ctx, getLivePugAnnotation,
 		arg.ProjectID,
 		arg.Origin,
 		arg.GroupKey,
 		arg.EndedAfter,
+		arg.EndedBy,
 	)
 	var i GetLivePugAnnotationRow
 	err := row.Scan(
@@ -180,8 +187,37 @@ func (q *Queries) HasAnnotationChartQueryNaming(ctx context.Context, arg HasAnno
 	return named, err
 }
 
+const hasPugAnnotationStarting = `-- name: HasPugAnnotationStarting :one
+select exists (
+  select 1 from annotations
+  where project_id = $1
+    and origin = $2
+    and start_time >= $3
+    and start_time < $4) as starting
+`
+
+type HasPugAnnotationStartingParams struct {
+	ProjectID   string
+	Origin      string
+	StartFrom   pgtype.Timestamptz
+	StartBefore pgtype.Timestamptz
+}
+
+// Whether a note of an origin starts in a project at or after start_from and before start_before, dismissed or not.
+func (q *Queries) HasPugAnnotationStarting(ctx context.Context, arg HasPugAnnotationStartingParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasPugAnnotationStarting,
+		arg.ProjectID,
+		arg.Origin,
+		arg.StartFrom,
+		arg.StartBefore,
+	)
+	var starting bool
+	err := row.Scan(&starting)
+	return starting, err
+}
+
 const listAnnotations = `-- name: ListAnnotations :many
-select a.id, a.start_time, a.end_time, a.ongoing, a.text, a.origin, a.burst, a.details, a.emoji, a.category, a.uri, a.chart_query, a.version, a.create_time, a.update_time,
+select a.id, a.start_time, a.end_time, a.ongoing, a.text, a.origin, a.burst, a.details, a.emoji, a.category, a.uri, a.chart_query, a.client_host, a.uri_set_by_client, a.version, a.create_time, a.update_time,
   coalesce(nullif(c.display_name, ''), split_part(c.email, '@', 1), '')::text as author_display_name
 from annotations a
 left join customers c on c.id = a.author_id
@@ -215,6 +251,8 @@ type ListAnnotationsRow struct {
 	Category          string
 	Uri               string
 	ChartQuery        []byte
+	ClientHost        string
+	UriSetByClient    bool
 	Version           int64
 	CreateTime        pgtype.Timestamptz
 	UpdateTime        pgtype.Timestamptz
@@ -251,6 +289,8 @@ func (q *Queries) ListAnnotations(ctx context.Context, arg ListAnnotationsParams
 			&i.Category,
 			&i.Uri,
 			&i.ChartQuery,
+			&i.ClientHost,
+			&i.UriSetByClient,
 			&i.Version,
 			&i.CreateTime,
 			&i.UpdateTime,
@@ -452,6 +492,106 @@ func (q *Queries) ListLivePugAnnotationsByKey(ctx context.Context, arg ListLiveP
 			&i.ProjectID,
 			&i.GroupKey,
 			&i.ID,
+			&i.StartTime,
+			&i.EndTime,
+			&i.Details,
+			&i.Version,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPugAnnotationsByKeys = `-- name: ListPugAnnotationsByKeys :many
+select id, group_key::text as group_key, start_time, end_time, details, (delete_time is not null)::boolean as dismissed
+from annotations
+where project_id = $1
+  and origin = $2
+  and group_key = any($3::text[])
+order by start_time, id
+`
+
+type ListPugAnnotationsByKeysParams struct {
+	ProjectID string
+	Origin    string
+	GroupKeys []string
+}
+
+type ListPugAnnotationsByKeysRow struct {
+	ID        string
+	GroupKey  string
+	StartTime pgtype.Timestamptz
+	EndTime   pgtype.Timestamptz
+	Details   []byte
+	Dismissed bool
+}
+
+// A project's notes of an origin under any of group_keys, dismissed ones too, the earliest first.
+func (q *Queries) ListPugAnnotationsByKeys(ctx context.Context, arg ListPugAnnotationsByKeysParams) ([]ListPugAnnotationsByKeysRow, error) {
+	rows, err := q.db.Query(ctx, listPugAnnotationsByKeys, arg.ProjectID, arg.Origin, arg.GroupKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPugAnnotationsByKeysRow
+	for rows.Next() {
+		var i ListPugAnnotationsByKeysRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.GroupKey,
+			&i.StartTime,
+			&i.EndTime,
+			&i.Details,
+			&i.Dismissed,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSourceAnnotationsWithoutUsual = `-- name: ListSourceAnnotationsWithoutUsual :many
+select id, project_id, start_time, end_time, details, version
+from annotations
+where origin = 'ORIGIN_TRAFFIC_SOURCE'
+  and delete_time is null
+  and details->'outcome'->'nextStepVisitorCount' is not null
+  and details->'outcome'->'usualNextStepVisitorsInSpan' is null
+order by end_time desc, id desc
+`
+
+type ListSourceAnnotationsWithoutUsualRow struct {
+	ID        string
+	ProjectID string
+	StartTime pgtype.Timestamptz
+	EndTime   pgtype.Timestamptz
+	Details   []byte
+	Version   int64
+}
+
+// Every project's traffic source notes, the latest first, that count who took a next step but not how many usually do in
+// as much time, but the dismissed ones.
+func (q *Queries) ListSourceAnnotationsWithoutUsual(ctx context.Context) ([]ListSourceAnnotationsWithoutUsualRow, error) {
+	rows, err := q.db.Query(ctx, listSourceAnnotationsWithoutUsual)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSourceAnnotationsWithoutUsualRow
+	for rows.Next() {
+		var i ListSourceAnnotationsWithoutUsualRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProjectID,
 			&i.StartTime,
 			&i.EndTime,
 			&i.Details,

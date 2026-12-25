@@ -38,7 +38,7 @@ type AffiliateReferral struct {
 
 type AlertEmail struct {
 	ID               string
-	AnnotationID     string
+	AnnotationID     pgtype.Text
 	CustomerID       string
 	UnsubscribeToken string
 	State            string
@@ -47,39 +47,45 @@ type AlertEmail struct {
 	Error            pgtype.Text
 	CreateTime       pgtype.Timestamptz
 	SentTime         pgtype.Timestamptz
+	Details          []byte
+	WeekSummaryID    pgtype.Text
 }
 
 type AlertSubscription struct {
-	CustomerID string
-	ProjectID  string
-	Subscribed bool
-	CreateTime pgtype.Timestamptz
-	UpdateTime pgtype.Timestamptz
+	CustomerID              string
+	ProjectID               string
+	Subscribed              pgtype.Bool
+	CreateTime              pgtype.Timestamptz
+	UpdateTime              pgtype.Timestamptz
+	TrafficSourceSubscribed pgtype.Bool
+	WeekSummarySubscribed   pgtype.Bool
 }
 
 type Annotation struct {
-	ID           string
-	ProjectID    string
-	StartTime    pgtype.Timestamptz
-	EndTime      pgtype.Timestamptz
-	Text         string
-	Origin       string
-	AuthorID     pgtype.Text
-	Burst        []byte
-	SetupKey     pgtype.Text
-	NewSinceTime pgtype.Timestamptz
-	DeleteTime   pgtype.Timestamptz
-	CreateTime   pgtype.Timestamptz
-	UpdateTime   pgtype.Timestamptz
-	Emoji        string
-	Category     string
-	Uri          string
-	Ongoing      bool
-	Span         pgtype.Range[pgtype.Timestamptz]
-	ChartQuery   []byte
-	Version      int64
-	Details      []byte
-	GroupKey     pgtype.Text
+	ID             string
+	ProjectID      string
+	StartTime      pgtype.Timestamptz
+	EndTime        pgtype.Timestamptz
+	Text           string
+	Origin         string
+	AuthorID       pgtype.Text
+	Burst          []byte
+	SetupKey       pgtype.Text
+	NewSinceTime   pgtype.Timestamptz
+	DeleteTime     pgtype.Timestamptz
+	CreateTime     pgtype.Timestamptz
+	UpdateTime     pgtype.Timestamptz
+	Emoji          string
+	Category       string
+	Uri            string
+	Ongoing        bool
+	Span           pgtype.Range[pgtype.Timestamptz]
+	ChartQuery     []byte
+	Version        int64
+	Details        []byte
+	GroupKey       pgtype.Text
+	ClientHost     string
+	UriSetByClient bool
 }
 
 type ApiKey struct {
@@ -348,6 +354,16 @@ type ErasureStatement struct {
 	DoneAt    pgtype.Timestamptz
 }
 
+type Goal struct {
+	ID          string
+	ProjectID   string
+	DisplayName string
+	Event       []byte
+	Version     int64
+	CreateTime  pgtype.Timestamptz
+	UpdateTime  pgtype.Timestamptz
+}
+
 type McpGrant struct {
 	ClientID      string
 	ClientName    string
@@ -363,6 +379,7 @@ type McpGrant struct {
 	ProvenDomain  pgtype.Text
 	RedirectUri   string
 	RevokeTime    pgtype.Timestamptz
+	FullAccess    bool
 }
 
 type Org struct {
@@ -482,6 +499,31 @@ type RefreshToken struct {
 	McpGrantID      pgtype.Text
 }
 
+type Release struct {
+	ID                   string
+	ProjectID            string
+	Kind                 string
+	Target               string
+	Version              string
+	Files                []string
+	AfterTime            pgtype.Timestamptz
+	SeenTime             pgtype.Timestamptz
+	LastSeenTime         pgtype.Timestamptz
+	VisitorCount         pgtype.Int8
+	PlatformVisitorCount pgtype.Int8
+}
+
+type ReleaseSite struct {
+	ProjectID      string
+	Hostname       string
+	LookTime       pgtype.Timestamptz
+	KeyFoundTime   pgtype.Timestamptz
+	FoundKeyID     pgtype.Text
+	ReadTime       pgtype.Timestamptz
+	ReadVersion    string
+	TurnedAwayTime pgtype.Timestamptz
+}
+
 type RetentionState struct {
 	Days         pgtype.Int8
 	ExpiredBy    pgtype.Text
@@ -505,4 +547,13 @@ type UsagePeriod struct {
 	PeriodEnd       pgtype.Timestamptz
 	PeriodStart     pgtype.Timestamptz
 	UsageComputedAt pgtype.Timestamptz
+}
+
+type WeekSummary struct {
+	ID         string
+	ProjectID  string
+	Week       pgtype.Date
+	Quiet      bool
+	Details    []byte
+	CreateTime pgtype.Timestamptz
 }

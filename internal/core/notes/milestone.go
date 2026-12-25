@@ -498,8 +498,12 @@ func bestDayText(d *annotationsv1.BestDay, span coreannotations.Span, loc *time.
 // dayDate gives the local date of the day holding t as "Jan 2", with its year
 // when that isn't the year of the day holding ref.
 func dayDate(loc *time.Location, t, ref time.Time) string {
-	day := localDate(loc, t)
-	if day.Year() != localDate(loc, ref).Year() {
+	return shortDate(localDate(loc, t), localDate(loc, ref))
+}
+
+// shortDate writes the date day, with its year when that isn't ref's.
+func shortDate(day, ref time.Time) string {
+	if day.Year() != ref.Year() {
 		return day.Format("Jan 2, 2006")
 	}
 	return day.Format("Jan 2")
@@ -523,6 +527,11 @@ func thousands(n int64) string {
 // the starts themselves rather than ClickHouse's zone functions: a lookup a half
 // hour rather than a row, so that 400 days stay cheap.
 func (r reader) dailyVisitors(ctx context.Context, projectIDs []string, starts []time.Time, end time.Time, more ...chq.Condition) (map[string]dailyCounts, error) {
+	return r.visitorsByDay(ctx, everyEvent, projectIDs, starts, end, more...)
+}
+
+// visitorsByDay is dailyVisitors over the rollup's rows that events picks.
+func (r reader) visitorsByDay(ctx context.Context, events chq.Condition, projectIDs []string, starts []time.Time, end time.Time, more ...chq.Condition) (map[string]dailyCounts, error) {
 	seconds := make([]int64, len(starts))
 	for i, start := range starts {
 		seconds[i] = start.Unix()
@@ -530,7 +539,7 @@ func (r reader) dailyVisitors(ctx context.Context, projectIDs []string, starts [
 	halves := chq.NewQuery().
 		Select("project_id", "bucket", "uniqMergeState(uniq_state) AS state").
 		From(rollup30m.Table).
-		Where(totals(starts[0], end, chq.In("project_id", projectIDs))...).
+		Where(counted(events, starts[0], end, chq.In("project_id", projectIDs))...).
 		Where(more...).
 		GroupBy("project_id", "bucket")
 	query, args, err := chq.NewQuery().

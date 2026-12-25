@@ -18,9 +18,11 @@ import (
 	expiredtokenscron "github.com/pug-sh/pug/internal/app/cron/expiredtokens"
 	notescron "github.com/pug-sh/pug/internal/app/cron/notes"
 	purgecron "github.com/pug-sh/pug/internal/app/cron/purge"
+	releasescron "github.com/pug-sh/pug/internal/app/cron/releases"
 	retentioncron "github.com/pug-sh/pug/internal/app/cron/retention"
 	tilescron "github.com/pug-sh/pug/internal/app/cron/tiles"
 	usagecron "github.com/pug-sh/pug/internal/app/cron/usage"
+	weeklycron "github.com/pug-sh/pug/internal/app/cron/weekly"
 	"github.com/pug-sh/pug/internal/app/migrate/clickhouse"
 	migratenats "github.com/pug-sh/pug/internal/app/migrate/nats"
 	"github.com/pug-sh/pug/internal/app/migrate/postgres"
@@ -37,9 +39,11 @@ import (
 	"github.com/pug-sh/pug/internal/core/email/templates"
 	natsworker "github.com/pug-sh/pug/internal/deps/nats"
 	"github.com/pug-sh/pug/internal/dotenv"
+	findingsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/findings/v1"
 	"github.com/pug-sh/pug/internal/slogx"
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 var (
@@ -274,9 +278,23 @@ var cronNotesCmd = &cobra.Command{
 
 var cronAlertsCmd = &cobra.Command{
 	Use:   "alerts",
-	Short: "Run a pass of alert emails; with PUG_ALERT_EMAILS_ENABLED off it only logs what it would email",
+	Short: "Run a pass of alert emails; of a kind whose setting is off it only logs what it would email",
 	Args:  cobra.NoArgs,
 	Run:   run(alertscron.Run),
+}
+
+var cronWeeklyCmd = &cobra.Command{
+	Use:   "weekly",
+	Short: "Work out last week for the weekly email; with PUG_WEEKLY_EMAILS_ENABLED off it does nothing",
+	Args:  cobra.NoArgs,
+	Run:   run(weeklycron.Run),
+}
+
+var cronReleasesCmd = &cobra.Command{
+	Use:   "releases",
+	Short: "Run a pass that looks for new versions of projects' websites and apps; with PUG_RELEASE_READER_ENABLED off it does nothing",
+	Args:  cobra.NoArgs,
+	Run:   run(releasescron.Run),
 }
 
 var cronRetentionCmd = &cobra.Command{
@@ -304,7 +322,7 @@ var emailToolCmd = &cobra.Command{
 }
 
 var emailPreviewCmd = &cobra.Command{
-	Use:   "preview <magic_link|invite|traffic_gap>",
+	Use:   "preview <magic_link|invite|traffic_gap|traffic_source|week_summary|week_summary_fewer>",
 	Short: "Render an email to HTML (or --text) for preview",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -345,9 +363,11 @@ var emailPreviewCmd = &cobra.Command{
 func renderEmailPreview(ctx context.Context, r *coreemail.Renderer, kind, sampleLink string) (html, text string, err error) {
 	switch kind {
 	case "magic_link":
-		return r.MagicLink(ctx, sampleLink)
+		_, html, text, err = r.MagicLink(ctx, "", sampleLink)
+		return html, text, err
 	case "invite":
-		return r.Invite(ctx, "Acme Inc", "Alice", sampleLink)
+		_, html, text, err = r.Invite(ctx, "", "Acme Inc", "Alice", sampleLink)
+		return html, text, err
 	case "traffic_gap":
 		return r.TrafficGap(ctx, coreemail.TrafficGapAlert{
 			ProjectName:             "Acme Web",
@@ -356,11 +376,36 @@ func renderEmailPreview(ctx context.Context, r *coreemail.Renderer, kind, sample
 			DailyVisitorCounts:      []int64{58, 64, 71, 66, 49, 41, 60, 63, 69, 74, 67, 52, 3, 0},
 			FirstDay:                time.Date(2026, time.March, 2, 10, 0, 0, 0, time.UTC),
 			LastVisitorTime:         time.Date(2026, time.March, 14, 14, 0, 0, 0, time.UTC),
+			ReleaseName:             "example.com",
+			ReleaseTime:             time.Date(2026, time.March, 14, 13, 45, 0, 0, time.UTC),
 			ChartURL:                sampleLink,
 			UnsubscribeURL:          sampleLink,
 		})
+	case "traffic_source":
+		since := time.Date(2026, time.March, 14, 14, 0, 0, 0, time.UTC)
+		return r.TrafficSource(ctx, coreemail.TrafficSourceAlert{
+			ProjectName:         "Acme Web",
+			Domain:              "news.ycombinator.com",
+			VisitorCount:        27,
+			Since:               since,
+			AsOf:                since.Add(2 * time.Hour),
+			LandingPath:         "/launch",
+			LandingVisitorCount: 20,
+			ChartURL:            sampleLink,
+			UnsubscribeURL:      sampleLink,
+		})
+	case "week_summary", "week_summary_fewer":
+		sample := sampleWeek
+		if kind == "week_summary_fewer" {
+			sample = sampleFewerWeek
+		}
+		var week findingsv1.WeekSummary
+		if err := protojson.Unmarshal([]byte(sample), &week); err != nil {
+			return "", "", fmt.Errorf("read the sample week: %w", err)
+		}
+		return r.WeekSummary(ctx, coreemail.NewWeekSummary("Acme Web", &week, time.UTC, sampleLink, sampleLink))
 	default:
-		return "", "", fmt.Errorf("unknown email %q (want magic_link|invite|traffic_gap)", kind)
+		return "", "", fmt.Errorf("unknown email %q (want magic_link|invite|traffic_gap|traffic_source|week_summary|week_summary_fewer)", kind)
 	}
 }
 
@@ -432,6 +477,7 @@ var devCmd = &cobra.Command{
 		fmt.Println("  "+yellow+"Burst notes:"+reset, "not scheduled; run", cyan+"pug cron bursts"+reset, "for one pass")
 		fmt.Println("  "+yellow+"Traffic notes:"+reset, "not scheduled; run", cyan+"pug cron notes"+reset, "for one pass")
 		fmt.Println("  "+yellow+"Alert emails:"+reset, "not scheduled; run", cyan+"pug cron alerts"+reset, "for one pass")
+		fmt.Println("  "+yellow+"New versions:"+reset, "not scheduled; run", cyan+"pug cron releases"+reset, "for one pass")
 		fmt.Println()
 
 		fmt.Println(green + "  Press Ctrl+C to stop" + reset)
@@ -529,6 +575,8 @@ func init() {
 	cronCmd.AddCommand(cronBurstsCmd)
 	cronCmd.AddCommand(cronNotesCmd)
 	cronCmd.AddCommand(cronAlertsCmd)
+	cronCmd.AddCommand(cronWeeklyCmd)
+	cronCmd.AddCommand(cronReleasesCmd)
 	rootCmd.AddCommand(cronCmd)
 
 	rootCmd.AddCommand(affiliatesCmd)

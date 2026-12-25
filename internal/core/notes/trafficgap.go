@@ -135,6 +135,19 @@ type judgedGap struct {
 	usual  int64
 }
 
+// judgeGaps returns the counts of the projects that their blocks before end can
+// judge.
+func judgeGaps(projects []Project, counts map[string]gapCounts, end time.Time) map[string]judgedGap {
+	judged := make(map[string]judgedGap, len(projects))
+	for _, p := range projects {
+		c := counts[p.ID].since(p.Created)
+		if usual, ok := gapUsual(c, end); ok && usual >= gapMinUsual {
+			judged[p.ID] = judgedGap{counts: c, usual: usual}
+		}
+	}
+	return judged
+}
+
 // fellTogether returns how many of the judged projects fell in the same block, 0
 // or 1, and whether that is so many that pug itself most likely lost their events:
 // at least gapTogether, and half of the judged ones.
@@ -196,13 +209,7 @@ func (s *Service) trafficGaps(ctx context.Context, projects []Project, now time.
 	if err != nil {
 		return res, failed(ctx, "look up live traffic gap notes", err)
 	}
-	judged := make(map[string]judgedGap, len(projects))
-	for _, p := range projects {
-		c := counts[p.ID].since(p.Created)
-		if usual, ok := gapUsual(c, end); ok && usual >= gapMinUsual {
-			judged[p.ID] = judgedGap{counts: c, usual: usual}
-		}
-	}
+	judged := judgeGaps(projects, counts, end)
 	res.Candidates = len(judged)
 	fell, together := fellTogether(judged)
 	held := 0
@@ -275,13 +282,25 @@ func noteDue(ctx context.Context, r reader, p Project, j judgedGap, end time.Tim
 // noteGap writes a new gap note over blocks 1 and 0.
 func (s *Service) noteGap(ctx context.Context, r reader, p Project, j judgedGap, end time.Time, res *Result) error {
 	span := coreannotations.Span{Start: blockStart(end, 1), End: end}
+	fell := j.counts.fallenBy(end)
 	return s.writeGap(ctx, r, p, nil, span, end, annotationsv1.TrafficGapDetails_builder{
 		UsualDailyVisitorCount:   proto.Int64(j.usual),
 		FirstWindowVisitorCount:  proto.Int64(j.counts.blocks[1]),
 		SecondWindowVisitorCount: proto.Int64(j.counts.blocks[0]),
 		DailyVisitorCounts:       j.counts.daily(end),
 		LastVisitorTime:          timestamppb.New(j.counts.last),
+		LastRelease:              s.lastRelease(ctx, p, fell.Add(-lastReleaseWithin), fell),
 	}.Build(), res)
+}
+
+// fallenBy returns when the project's visitors had fallen, for blocks that make a gap. With none in block 0, that is the end of
+// the last half hour with one. Otherwise it is two hours into block 1, which holds a tenth of a usual day at most, and that is
+// about what two hours bring.
+func (c gapCounts) fallenBy(end time.Time) time.Time {
+	if c.blocks[0] == 0 {
+		return c.last.Add(halfHour)
+	}
+	return blockStart(end, 1).Add(2 * time.Hour)
 }
 
 // extendGap moves a live gap note's end to end while the project is quiet in
@@ -290,7 +309,7 @@ func (s *Service) noteGap(ctx context.Context, r reader, p Project, j judgedGap,
 // gap itself drags down. So a note that ended at a recovery stays ended when
 // visitors fall again, whether or not a pass saw the recovery. A note grows to 90
 // days at most, and is written only when its end moves; all its counts but the
-// span's visitors stay as stored.
+// span's visitors and their daily average stay as stored.
 func (s *Service) extendGap(ctx context.Context, r reader, p Project, n *coreannotations.PugNote, c gapCounts, end time.Time, res *Result) error {
 	stored, _ := n.Details.(*annotationsv1.TrafficGapDetails)
 	usual := stored.GetUsualDailyVisitorCount()
@@ -317,11 +336,12 @@ func (s *Service) extendGap(ctx context.Context, r reader, p Project, n *coreann
 		SecondWindowVisitorCount: proto.Int64(stored.GetSecondWindowVisitorCount()),
 		DailyVisitorCounts:       stored.GetDailyVisitorCounts(),
 		LastVisitorTime:          stored.GetLastVisitorTime(),
+		LastRelease:              stored.GetLastRelease(),
 	}.Build(), res)
 }
 
 // writeGap writes a gap note over span, live while it ended no earlier than
-// block 1's start, and counts the span's visitors into d. live is the note the
+// block 1's start, and sets what d says of the whole span. live is the note the
 // pass read for p, which the write extends, or nil for a new note.
 func (s *Service) writeGap(ctx context.Context, r reader, p Project, live *coreannotations.PugNote, span coreannotations.Span,
 	end time.Time, d *annotationsv1.TrafficGapDetails, res *Result,
@@ -331,6 +351,7 @@ func (s *Service) writeGap(ctx context.Context, r reader, p Project, live *corea
 		return failed(ctx, "read a traffic gap's visitors", err, slog.String("project_id", p.ID))
 	}
 	d.SetVisitorCount(visitors)
+	d.SetAverageDailyVisitors(daily)
 	return s.note(ctx, s.cfg.TrafficGaps, coreannotations.PugNoteWrite{
 		ProjectID:  p.ID,
 		Origin:     annotationsv1.Origin_ORIGIN_TRAFFIC_GAP,
@@ -338,7 +359,7 @@ func (s *Service) writeGap(ctx context.Context, r reader, p Project, live *corea
 		EndedAfter: blockStart(end, 1),
 		Live:       live,
 		Span:       span,
-		Text:       gapText(d, daily, span, p.Loc),
+		Text:       gapText(d, span, p.Loc),
 		Details:    d,
 		Emoji:      gapEmoji,
 		Category:   commonannotationsv1.Category_CATEGORY_DATA,

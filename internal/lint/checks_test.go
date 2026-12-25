@@ -97,6 +97,12 @@ insert into billing_meter_periods (org_id) values (@org_id);
 -- name: DeleteBillingProductPrice :exec
 delete from billing_product_prices where provider_product_id = @provider_product_id;
 
+-- name: SaveReleaseSite :exec
+insert into release_sites (project_id) values (@project_id);
+
+-- name: CreateRelease :exec
+insert into releases (id) values (@id);
+
 -- name: UpsertRetentionState :exec
 insert into retention_state (org_id) values (@org_id);
 
@@ -111,6 +117,9 @@ insert into alert_subscriptions (customer_id) values (@customer_id);
 
 -- name: CreateAlertEmail :execrows
 insert into alert_emails (id) values (@id);
+
+-- name: CreateWeekSummary :execrows
+insert into week_summaries (id) values (@id);
 `
 
 const fixtureGoMod = "module fixture\n\ngo 1.27\n"

@@ -327,6 +327,29 @@ func TestDelete(t *testing.T) {
 	}
 }
 
+func TestGet(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	t0 := time.Date(2026, 5, 12, 9, 0, 0, 0, time.UTC)
+	launch := f.filed(t, t0)
+	if got, err := f.svc.Get(ctx, f.project, launch.GetId()); err != nil || !proto.Equal(got, launch) {
+		t.Errorf("Get = %v, %v; want %v", got, err, launch)
+	}
+	dismissed := f.burst(t, f.project, "k", Span{Start: t0, End: t0.Add(time.Minute)})
+	if err := f.svc.Delete(ctx, f.project, dismissed, ""); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	for name, at := range map[string]struct{ project, id string }{
+		"another project's note": {f.other, launch.GetId()},
+		"a dismissed one":        {f.project, dismissed},
+		"one that never was":     {f.project, xid.New().String()},
+	} {
+		if got, err := f.svc.Get(ctx, at.project, at.id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Get of %s = %v, %v; want ErrNotFound", name, got, err)
+		}
+	}
+}
+
 func TestAuthorDeleted(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
@@ -374,6 +397,88 @@ func TestAuthorWithoutDisplayName(t *testing.T) {
 	for name, got := range map[string]string{"Create": created.GetAuthorDisplayName(), "List": listed[0].GetAuthorDisplayName()} {
 		if got != "bo" {
 			t.Errorf("%s: author display name = %q, want %q", name, got, "bo")
+		}
+	}
+}
+
+// A note an app added for a person is still theirs, and keeps the app's host. Only the app that adds a note is on it:
+// one that edits a note written by hand isn't.
+func TestClientHost(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	// With its port, as the consent page names an app.
+	const host = "assistant.example.com:8443"
+	t0 := time.Date(2026, 5, 12, 9, 30, 0, 0, time.UTC)
+
+	added, err := f.svc.Create(ctx, f.project, f.author, PersonNote{Text: "Launch", Start: t0, ClientHost: host})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if got := added.GetClientHost(); got != host {
+		t.Errorf("client host = %q, want %q", got, host)
+	}
+	edited, err := f.svc.Update(ctx, f.project, added.GetId(), "", PersonNote{Text: "Launched"}, Fields{Text: true})
+	if err != nil {
+		t.Fatalf("Update from the dashboard: %v", err)
+	}
+	if edited.GetClientHost() != host || edited.GetAuthorDisplayName() != "Ada" {
+		t.Errorf("after an edit in the dashboard, client host = %q and author = %q, want %q and Ada",
+			edited.GetClientHost(), edited.GetAuthorDisplayName(), host)
+	}
+
+	byHand, err := f.svc.Update(ctx, f.project, f.note(t, f.project, "By hand", t0), "",
+		PersonNote{Text: "By hand, fixed", ClientHost: host}, Fields{Text: true})
+	if err != nil {
+		t.Fatalf("Update from an app: %v", err)
+	}
+	if byHand.HasClientHost() {
+		t.Errorf("a note written by hand has client host %q once an app edited it, want none", byHand.GetClientHost())
+	}
+
+	if _, err := f.pg.Exec(ctx, "delete from customers where id = $1", f.author); err != nil {
+		t.Fatalf("delete the author: %v", err)
+	}
+	left := f.find(t, added.GetId(), t0, t0.Add(time.Minute))
+	if left.GetClientHost() != host || left.HasAuthorDisplayName() {
+		t.Errorf("once the author is deleted, client host = %q and author = %q, want %q and none",
+			left.GetClientHost(), left.GetAuthorDisplayName(), host)
+	}
+}
+
+// The dashboard asks for the icon of a note's link by itself, so it has to know when an app chose the link. The mark
+// stays while that link does.
+func TestLinkSetByClient(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	const host = "assistant.example.com"
+	t0 := time.Date(2026, 5, 12, 9, 30, 0, 0, time.UTC)
+
+	note, err := f.svc.Create(ctx, f.project, f.author, PersonNote{Text: "Launch", Start: t0, URI: releaseLink, ClientHost: host})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if !note.GetUriSetByClient() {
+		t.Error("an app added the note with a link: uri_set_by_client = false, want true")
+	}
+	second, third := "https://example.com/releases/2", "https://example.com/releases/3"
+	for _, step := range []struct {
+		name    string
+		note    PersonNote
+		replace Fields
+		want    bool
+	}{
+		{"the dashboard saves new text and the same link", PersonNote{Text: "Launched", URI: releaseLink}, Fields{Text: true, URI: true}, true},
+		{"the dashboard saves another link", PersonNote{URI: second}, Fields{URI: true}, false},
+		{"an app saves the person's link again", PersonNote{URI: second, ClientHost: host}, Fields{URI: true}, false},
+		{"an app sets a third link", PersonNote{URI: third, ClientHost: host}, Fields{URI: true}, true},
+		{"an app clears the link", PersonNote{ClientHost: host}, Fields{URI: true}, false},
+	} {
+		got, err := f.svc.Update(ctx, f.project, note.GetId(), "", step.note, step.replace)
+		if err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if got.GetUriSetByClient() != step.want {
+			t.Errorf("%s: uri_set_by_client = %t, want %t", step.name, got.GetUriSetByClient(), step.want)
 		}
 	}
 }
@@ -1098,6 +1203,10 @@ func TestListDecodesPugNoteDetails(t *testing.T) {
 	gap := insertPugNote(t, f.pg, f.project, "ORIGIN_TRAFFIC_GAP", "project", span, `{"usualDailyVisitorCount":"170"}`)
 	best := insertPugNote(t, f.pg, f.project, "ORIGIN_MILESTONE", "best-day", span, `{"bestDay":{"peakDayVisitorCount":"240"}}`)
 	launch := insertPugNote(t, f.pg, f.project, "ORIGIN_PAGE_LAUNCH", "page:0", span, `{"path":"/blog/launch","visitorCount":"24"}`)
+	app := insertPugNote(t, f.pg, f.project, "ORIGIN_RELEASE", "app:2.4.0", span,
+		`{"app":{"version":"2.4.0","platforms":[{"platform":"android","visitorCount":"214"}]}}`)
+	content := insertPugNote(t, f.pg, f.project, "ORIGIN_CONTENT_LAUNCH", "content:0", span,
+		`{"idProperty":"productId","contentId":"rain-jacket","peakDayVisitorCount":"240"}`)
 	got, _, err := f.svc.List(t.Context(), f.project, t0, t0.Add(time.Hour), 0, "")
 	if err != nil {
 		t.Fatalf("List: %v", err)
@@ -1129,6 +1238,18 @@ func TestListDecodesPugNoteDetails(t *testing.T) {
 	}
 	if o := byID[launch].GetOrigin(); o != annotationsv1.Origin_ORIGIN_PAGE_LAUNCH {
 		t.Errorf("the page launch note's origin = %v", o)
+	}
+	if d := byID[app].GetRelease().GetApp(); d.GetVersion() != "2.4.0" || len(d.GetPlatforms()) != 1 || d.GetPlatforms()[0].GetVisitorCount() != 214 {
+		t.Errorf("the new version's details = %v, want 2.4.0 on one platform with 214 visitors", byID[app].GetRelease())
+	}
+	if o := byID[app].GetOrigin(); o != annotationsv1.Origin_ORIGIN_RELEASE {
+		t.Errorf("the new version's origin = %v", o)
+	}
+	if d := byID[content].GetContentLaunch(); d.GetIdProperty() != "productId" || d.GetContentId() != "rain-jacket" || d.GetPeakDayVisitorCount() != 240 {
+		t.Errorf("the new content's details = %v, want the productId rain-jacket and 240 visitors", d)
+	}
+	if o := byID[content].GetOrigin(); o != annotationsv1.Origin_ORIGIN_CONTENT_LAUNCH {
+		t.Errorf("the new content's origin = %v", o)
 	}
 }
 

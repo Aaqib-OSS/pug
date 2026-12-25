@@ -3,8 +3,11 @@ package dashboard.annotations.v1;
 
 import "buf/validate/validate.proto";
 import "common/annotations/v1/annotations.proto";
+import "common/releases/v1/releases.proto";
+import "common/v1/time.proto";
 import "google/protobuf/field_mask.proto";
 import "google/protobuf/timestamp.proto";
+import "shared/findings/v1/findings.proto";
 import "shared/insights/v1/insights.proto";
 import option "google/protobuf/cpp_features.proto";
 
@@ -16,11 +19,11 @@ option features.(pb.cpp).enum_name_uses_string_view = false;
 option go_package = "github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1;annotationsv1";
 
 // Annotations are notes pinned to a time on a project's charts: notes that
-// people write, and notes that pug writes about the project's web traffic: an
+// people write, and notes that pug writes about the project's traffic: an
 // automated burst, a traffic source that brought far more visitors than usual,
-// visitors falling far below usual, a milestone such as a best day, or a new
-// page that drew many visitors. The project comes from the x-project-id
-// header.
+// visitors falling far below usual, a milestone such as a best day, a new page
+// or new content in an app that drew many visitors, or a new version. The
+// project comes from the x-project-id header.
 service AnnotationsService {
   // Lists the notes that overlap [start_time, end_time), by start time and then
   // id. Soft-deleted notes pug wrote are left out, and so is a note of an
@@ -51,6 +54,15 @@ service AnnotationsService {
   // the note changed since, it gets ABORTED with ANNOTATION_CHANGED and
   // nothing changes.
   rpc Delete(DeleteRequest) returns (DeleteResponse);
+  // Compares a chart's figure after a note with the same span of the weeks
+  // before it. The span is the 7 days after a moment, or the whole hours since
+  // it when fewer have passed, at least 24; a range that is over, of at most 35
+  // days; or the days after a traffic source's surge ended or a new version
+  // went out, counted like a moment's. The comparison is unset when there is
+  // nothing to compare: at any other time, on the other notes pug writes, and
+  // when the chart has nothing after the note and no figure before it to set
+  // that against. A note that doesn't exist is NOT_FOUND.
+  rpc Compare(CompareRequest) returns (CompareResponse);
 }
 
 // Who wrote a note.
@@ -73,6 +85,12 @@ export enum Origin {
   // Pug wrote it when the share of the project's visitors that are cookieless
   // moved far, two days running.
   ORIGIN_COOKIELESS_SHIFT = 7;
+  // Pug wrote it when a new version of one of the project's websites or apps
+  // went out.
+  ORIGIN_RELEASE = 8;
+  // Pug wrote it for content that was new in an app, such as a film or a
+  // product, and drew many of the app's visitors soon after.
+  ORIGIN_CONTENT_LAUNCH = 9;
 }
 
 // A note pinned to a moment, or to a span, on the project's charts.
@@ -104,6 +122,10 @@ export message Annotation {
     PageLaunchDetails page_launch = 19;
     // What pug saw when the cookieless share moved.
     CookielessShiftDetails cookieless_shift = 20;
+    // What pug saw of the new version.
+    ReleaseDetails release = 23;
+    // What pug saw of the new content.
+    ContentLaunchDetails content_launch = 24;
   }
   google.protobuf.Timestamp create_time = 8;
   google.protobuf.Timestamp update_time = 9;
@@ -122,6 +144,14 @@ export message Annotation {
   shared.insights.v1.InsightQuerySpec chart_query = 14;
   // Output only. Changes on every write to the note, per AIP-154.
   string etag = 15;
+  // Output only. The host of the MCP client that added the note for its
+  // author, such as "assistant.example.com". Unset on a note written in the
+  // dashboard. An edit keeps it.
+  string client_host = 21;
+  // Output only. An MCP client chose uri, so the dashboard doesn't ask for
+  // that site's icon: the request alone could carry data out. False again once
+  // a person sets another uri.
+  bool uri_set_by_client = 22;
 }
 
 // What pug saw in a burst: who arrived, from which browser setup, and the
@@ -168,10 +198,9 @@ export message TrafficSourceDetails {
   // The campaign that the most of its visitors arrived with on one day of the
   // note, when 15 or more did. Unset until 15 did.
   TrafficSourceCampaign campaign = 7;
-  // How many of its visitors took a next step after arriving, against how many
-  // of the project's visitors usually do. Unset on a note written before pug
-  // counted them. When the count failed as pug last wrote the note, it has only
-  // the usual counts, or is unset if pug had none.
+  // How many of its visitors took a next step after arriving, and how many of
+  // the project's visitors usually do. Unset on a note written before pug
+  // counted them, and when the count failed as pug last wrote the note.
   TrafficSourceOutcome outcome = 8;
 }
 
@@ -188,15 +217,65 @@ export message TrafficSourceOutcome {
   int64 visitor_count = 1;
   // How many of them took a next step.
   int64 next_step_visitor_count = 2;
-  // The project's distinct visitors over the 28 days before the note started,
-  // or since the project was created when that is later, counted when the note
-  // started.
+  // The project's distinct visitors, from any source, over the 28 days before
+  // the note started, or since the project was created when that is later.
   int64 usual_visitor_count = 3;
-  // How many of them took a next step, counted when the note started.
+  // How many of them took a next step. That is over far more time than the note
+  // covers: compare the note with usual_next_step_visitors_in_span.
   int64 usual_next_step_visitor_count = 4;
   // How many of the note's visitors had taken none when pug last wrote it but
   // still had time to, so next_step_visitor_count may still grow by as many.
   int64 pending_visitor_count = 5;
+  // How many of the project's visitors, from any source, usually take a next
+  // step in as much time as the note covers: the average over the same hours of
+  // the days before it, up to 28 days back. The note's next_step_visitor_count
+  // came on top of these. Unset with no such hours to count since the site's
+  // first page view, and on a note written before pug counted it.
+  double usual_next_step_visitors_in_span = 7;
+  // How they did on each of the project's goals, in the order the goals were
+  // added. A goal takes the place of pug's guess at a next step, so with any
+  // here next_step_visitor_count, usual_next_step_visitor_count,
+  // pending_visitor_count and usual_next_step_visitors_in_span are unset.
+  repeated GoalOutcome goals = 8;
+
+  // How the two shares compared, before pug counted the above.
+  reserved 6;
+  reserved usual_comparison;
+}
+
+// How a note's visitors did on one of the project's goals, as the goal was when
+// pug last counted it.
+export message GoalOutcome {
+  // The goal's id and etag, as shared.goals.v1 has them. The goal has another
+  // etag once it changes.
+  string goal_id = 1;
+  string goal_etag = 2;
+  string display_name = 3;
+  // How many of the note's visitors reached it within a day of their first page
+  // view of the note, and after it: landing on a goal's page isn't reaching it.
+  // Unset when pug can't tell, and the note's text then says nothing of the goal:
+  // none of them did, and neither did any visitor of the project's of their kind,
+  // cookieless or not, in the 28 days before the note. People who sign in on
+  // another site get another id there, for one.
+  int64 visitor_count = 4;
+  // How many of the note's visitors hadn't when pug last wrote it but still had
+  // time to. Unset with visitor_count.
+  int64 pending_visitor_count = 5;
+  // How many of the project's visitors, from any source, usually reach it in as
+  // much time as the note covers: the average over the same hours of the days
+  // before it, up to 28 days back. The note's visitor_count came on top of these.
+  // Unset with no such hours to count since the site's first page view.
+  double usual_visitors_in_span = 6;
+}
+
+// Not used any more: usual_next_step_visitors_in_span took its place.
+export enum UsualComparison {
+  USUAL_COMPARISON_UNSPECIFIED = 0;
+  USUAL_COMPARISON_TOO_FEW_VISITORS = 1;
+  USUAL_COMPARISON_PENDING = 2;
+  USUAL_COMPARISON_WELL_UNDER = 3;
+  USUAL_COMPARISON_WELL_OVER = 4;
+  USUAL_COMPARISON_NO_CLEAR_DIFFERENCE = 5;
 }
 
 // A page that a traffic source's visitors landed on.
@@ -241,6 +320,14 @@ export message TrafficGapDetails {
   // When the last half hour with a visitor before the end of the second window
   // starts, kept in the same way. Unset on a note written before pug kept it.
   google.protobuf.Timestamp last_visitor_time = 6;
+  // The average of the distinct visitors in each whole 24 hours of the note's
+  // span. 0 is a real average, so check whether it is set: a note written before
+  // pug kept it has none.
+  double average_daily_visitors = 7;
+  // The new version of the project's websites and apps that went out last before
+  // the fall, kept as when pug first wrote the note. Unset when pug knew of none
+  // in the 24 hours before it.
+  common.releases.v1.Release last_release = 8;
 }
 
 // What pug saw at a milestone of the project's own.
@@ -323,6 +410,88 @@ export message CookielessShiftDetails {
   int64 previous_cookieless_visitor_count = 4;
   // How many days before were counted, 14 at most.
   int32 previous_day_count = 5;
+  // The new version of the project's websites and apps that went out last before
+  // the end of the note's day. Unset when pug knew of none on that day or the
+  // one before it.
+  common.releases.v1.Release last_release = 6;
+}
+
+// What pug saw of a new version.
+export message ReleaseDetails {
+  oneof target {
+    WebsiteRelease website = 1;
+    AppRelease app = 2;
+  }
+}
+
+// The new versions of one of the project's websites on one of its days. Pug
+// noticed them when the script files that the site's front page names changed.
+export message WebsiteRelease {
+  // Without a leading www.
+  string hostname = 1;
+  // How many versions went out in the note's time.
+  int64 version_count = 2;
+}
+
+// A new version of the project's app. The note is at its start on the first
+// system it came out on.
+export message AppRelease {
+  // As the app sends it.
+  string version = 1;
+  // The systems it is out on, the first one first. One that gets it more than
+  // 28 days after the first has a note of its own.
+  repeated AppReleasePlatform platforms = 2;
+}
+
+// A new version on one system.
+export message AppReleasePlatform {
+  // The system, as events name it in $platform, such as "android".
+  string platform = 1;
+  // When pug first saw it out: at least 15 people, and a tenth of all on the
+  // system, had it within a day.
+  google.protobuf.Timestamp release_time = 2;
+  // Distinct visitors on the system who had it in the 24 hours after that, and
+  // until those are over in the last 24.
+  int64 visitor_count = 3;
+  // The same for every version.
+  int64 platform_visitor_count = 4;
+}
+
+// What pug saw of content that was new in an app and drew many of the app's
+// visitors soon after. Content is what the app's events name by an id, such as a
+// film, an article or a product.
+export message ContentLaunchDetails {
+  // The event property that holds the id, as the app sends it, such as
+  // "content_id" or "productId".
+  string id_property = 1 [(buf.validate.field).string.pattern = "^\\$?[a-zA-Z0-9_.-]+$"];
+  // The id as the app sends it, at most 100 characters.
+  string content_id = 2;
+  // Its name, cut to 100 characters: the one that most visitors sent on its
+  // busiest day, in the property that goes with id_property, such as
+  // "content_name" or "productName". Unset when fewer than 15 sent it.
+  string display_name = 3;
+  // When it was first opened, by the first event that arrived within an hour of
+  // its own date, since a phone's clock can be wrong.
+  google.protobuf.Timestamp first_event_time = 4;
+  // Its busiest day's distinct visitors in the app, of the days a pass saw it
+  // draw at least 15 and a quarter of a usual day's.
+  int64 peak_day_visitor_count = 5;
+  // When that day starts.
+  google.protobuf.Timestamp peak_day_start_time = 6;
+  // All of the app's distinct visitors that day.
+  int64 peak_day_app_visitor_count = 7;
+  // The app's usual day then: the median of its distinct visitors on each of
+  // the 14 days before.
+  int64 usual_daily_visitor_count = 8;
+  // How many others with an id in the same property were new too, and drew at
+  // least 15 visitors that day. Unset until that day is over.
+  int64 peak_day_other_launch_count = 9;
+  // How that day's visitors did on each of the project's own goals. Here they
+  // arrive with their first event of the content that day, which can reach a
+  // goal itself. A goal has no usual number here. It has no visitor count when
+  // none of them reached it, or when pug couldn't have seen it: pug can't tell
+  // the two apart here.
+  repeated GoalOutcome goals = 10;
 }
 
 export message ListRequest {
@@ -518,3 +687,63 @@ export message DeleteRequest {
 }
 
 export message DeleteResponse {}
+
+export message CompareRequest {
+  option (buf.validate.message).cel = {
+    id: "compare_request.one_figure"
+    message: "Compare takes a trends or segmentation chart of one event or one session metric, with no formula."
+    expression:
+      "!has(this.chart_query) || (this.chart_query.insight_type in ["
+      "  shared.insights.v1.InsightType.INSIGHT_TYPE_TRENDS,"
+      "  shared.insights.v1.InsightType.INSIGHT_TYPE_SEGMENTATION"
+      "] && this.chart_query.formulas.size() == 0 && (has(this.chart_query.session)"
+      "  ? !(this.chart_query.session.metric in ["
+      "    shared.insights.v1.SessionMetric.SESSION_METRIC_ENTRY,"
+      "    shared.insights.v1.SessionMetric.SESSION_METRIC_EXIT"
+      "  ])"
+      "  : this.chart_query.events.size() == 1))"
+  };
+
+  string id = 1 [(buf.validate.field) = {
+    required: true
+    string: {pattern: "^[0-9a-v]{20}$"}
+  }];
+  // The chart to compare: its one event or session metric, with its filters and
+  // its bot and cookieless settings. Its breakdowns are ignored, so all their
+  // values count together.
+  shared.insights.v1.InsightQuerySpec chart_query = 2 [(buf.validate.field).required = true];
+}
+
+export message CompareResponse {
+  // Unset when there is nothing to compare.
+  Comparison comparison = 1;
+}
+
+// A chart's figure after a note and in the weeks before it.
+export message Comparison {
+  ComparedWindow after = 1;
+  // The 4 windows like it before the note, nearest first, with the ones that
+  // don't count and why.
+  repeated ComparedWindow earlier = 2;
+  // Whether after's value is within the usual range of the earlier ones that
+  // count. Unset when none does, and for a figure that isn't a count, such as a
+  // bounce rate.
+  bool usual = 3;
+  // The other notes that start up to 24 hours before after's time_range or
+  // overlap it, the nearest to its start first. At most 20: when more are near,
+  // notes people wrote are kept before those pug wrote.
+  repeated Annotation annotations = 4;
+}
+
+// A chart's figure over one span.
+export message ComparedWindow {
+  common.v1.TimeRange time_range = 1;
+  // The figure as a segmentation of the chart answers it: a count, a sum, an
+  // average or a percentage. Unset for an average or a percentage of nothing,
+  // such as the bounce rate of a day without sessions.
+  double value = 2;
+  // Why the window doesn't count. Unset when it does.
+  shared.findings.v1.Exclusion exclusion = 3;
+  // The note that left it out, with EXCLUSION_NOTE.
+  string annotation_id = 4;
+}

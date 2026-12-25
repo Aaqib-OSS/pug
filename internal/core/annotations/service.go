@@ -82,7 +82,14 @@ type PersonNote struct {
 	// ChartQuery is the query of the chart the note was written on, nil for
 	// none.
 	ChartQuery *insightsv1.InsightQuerySpec
+	// ClientHost is the host of the MCP client making the call, "" for the
+	// dashboard. Create keeps it on the note. Update leaves the note's own and
+	// reads this one only for whether a client chose URI.
+	ClientHost string
 }
+
+// uriSetByClient reports whether an MCP client is setting the note's link.
+func (n PersonNote) uriSetByClient() bool { return n.ClientHost != "" && n.URI != "" }
 
 // Fields names the fields an Update replaces. A field left out keeps its
 // stored value.
@@ -200,6 +207,29 @@ func (s *Service) List(ctx context.Context, projectID string, start, end time.Ti
 	return notes, next, nil
 }
 
+// Lister is *Service, but in its callers' tests.
+type Lister interface {
+	List(ctx context.Context, projectID string, start, end time.Time, pageSize int32, pageToken string) ([]*annotationsv1.Annotation, string, error)
+}
+
+// ListAll returns the notes of every page l lists of the project's in
+// [start, end).
+func ListAll(ctx context.Context, l Lister, projectID string, start, end time.Time) ([]*annotationsv1.Annotation, error) {
+	var all []*annotationsv1.Annotation
+	token := ""
+	for {
+		notes, next, err := l.List(ctx, projectID, start, end, 500, token)
+		if err != nil {
+			return nil, fmt.Errorf("list notes: %w", err)
+		}
+		all = append(all, notes...)
+		if next == "" {
+			return all, nil
+		}
+		token = next
+	}
+}
+
 // parsePageToken reads a token List returned: the last note's start time in
 // unix microseconds, an underscore, and its id. An empty token starts at the
 // beginning.
@@ -218,6 +248,13 @@ func parsePageToken(token string) (time.Time, string, error) {
 	return time.UnixMicro(n), id, nil
 }
 
+// Get returns one of the project's notes. It returns ErrNotFound for one that
+// isn't there, was dismissed, or has an origin this server doesn't know.
+func (s *Service) Get(ctx context.Context, projectID, id string) (_ *annotationsv1.Annotation, err error) {
+	defer func() { recordFailure(ctx, "get", err) }()
+	return s.get(ctx, projectID, id)
+}
+
 // Create adds a person's note, written by authorID. It returns
 // ErrUnsupportedEmoji for an emoji Twemoji doesn't draw.
 func (s *Service) Create(ctx context.Context, projectID, authorID string, n PersonNote) (_ *annotationsv1.Annotation, err error) {
@@ -231,17 +268,19 @@ func (s *Service) Create(ctx context.Context, projectID, authorID string, n Pers
 	}
 	id := xid.New().String()
 	if err := s.write.CreateAnnotation(ctx, dbwrite.CreateAnnotationParams{
-		ID:         id,
-		ProjectID:  projectID,
-		StartTime:  postgres.NewTimestamptz(n.Start),
-		EndTime:    endTime(n),
-		Ongoing:    n.Ongoing,
-		Text:       n.Text,
-		AuthorID:   authorID,
-		Emoji:      n.Emoji,
-		Category:   n.Category.String(),
-		Uri:        n.URI,
-		ChartQuery: query,
+		ID:             id,
+		ProjectID:      projectID,
+		StartTime:      postgres.NewTimestamptz(n.Start),
+		EndTime:        endTime(n),
+		Ongoing:        n.Ongoing,
+		Text:           n.Text,
+		AuthorID:       authorID,
+		Emoji:          n.Emoji,
+		Category:       n.Category.String(),
+		Uri:            n.URI,
+		ChartQuery:     query,
+		ClientHost:     n.ClientHost,
+		UriSetByClient: n.uriSetByClient(),
 	}); err != nil {
 		if rangeViolation(err) {
 			return nil, ErrInvalidRange
@@ -280,26 +319,27 @@ func (s *Service) Update(ctx context.Context, projectID, id, etag string, n Pers
 			}
 		}
 		updated, err = s.write.UpdatePersonAnnotation(ctx, dbwrite.UpdatePersonAnnotationParams{
-			SetText:       replace.Text,
-			Text:          n.Text,
-			SetStartTime:  replace.Start,
-			StartTime:     postgres.NewTimestamptz(n.Start),
-			SetEndTime:    replace.End,
-			EndTime:       endTime(n),
-			SetOngoing:    replace.Ongoing,
-			Ongoing:       n.Ongoing,
-			SetEmoji:      replace.Emoji,
-			Emoji:         n.Emoji,
-			SetCategory:   replace.Category,
-			Category:      n.Category.String(),
-			SetUri:        replace.URI,
-			Uri:           n.URI,
-			SetChartQuery: replace.ChartQuery,
-			ChartQuery:    query,
-			CheckEtag:     etag != "",
-			Version:       etagVersion(etag),
-			ProjectID:     projectID,
-			ID:            id,
+			SetText:        replace.Text,
+			Text:           n.Text,
+			SetStartTime:   replace.Start,
+			StartTime:      postgres.NewTimestamptz(n.Start),
+			SetEndTime:     replace.End,
+			EndTime:        endTime(n),
+			SetOngoing:     replace.Ongoing,
+			Ongoing:        n.Ongoing,
+			SetEmoji:       replace.Emoji,
+			Emoji:          n.Emoji,
+			SetCategory:    replace.Category,
+			Category:       n.Category.String(),
+			SetUri:         replace.URI,
+			Uri:            n.URI,
+			UriSetByClient: n.uriSetByClient(),
+			SetChartQuery:  replace.ChartQuery,
+			ChartQuery:     query,
+			CheckEtag:      etag != "",
+			Version:        etagVersion(etag),
+			ProjectID:      projectID,
+			ID:             id,
 		})
 		if rangeViolation(err) {
 			return nil, ErrInvalidRange
@@ -368,10 +408,10 @@ func (s *Service) Delete(ctx context.Context, projectID, id, etag string) (err e
 // where it was met, so the handler only translates it. ErrNotFound,
 // ErrNotEditable, ErrUnsupportedEmoji, ErrInvalidRange and ErrChanged are
 // answers, not failures. The methods a pass calls to write pug's notes, the
-// burst notes' and LivePugNote, LivePugNotes, LivePugNotesByKey and
-// WritePugNote, return their errors unrecorded: the pass logs and records each
-// failure itself, with the step and project, so recording here too would record
-// it twice. It skips WritePugNote's ErrChanged, which is an answer there too.
+// burst notes', WritePugNote and those whose names start with LivePugNote,
+// return their errors unrecorded: the pass logs and records each failure
+// itself, with the step and project, so recording here too would record it
+// twice. It skips WritePugNote's ErrChanged, which is an answer there too.
 func recordFailure(ctx context.Context, op string, err error) {
 	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotEditable) || errors.Is(err, ErrUnsupportedEmoji) ||
 		errors.Is(err, ErrInvalidRange) || errors.Is(err, ErrChanged) || errors.Is(err, ErrInvalidChartQuery) {
@@ -424,6 +464,12 @@ func decode(r dbread.ListAnnotationsRow) (*annotationsv1.Annotation, error) {
 	if r.Uri != "" {
 		b.Uri = proto.String(r.Uri)
 	}
+	if r.UriSetByClient {
+		b.UriSetByClient = proto.Bool(true)
+	}
+	if r.ClientHost != "" {
+		b.ClientHost = proto.String(r.ClientHost)
+	}
 	if r.EndTime.Valid {
 		b.EndTime = timestamppb.New(r.EndTime.Time)
 	}
@@ -454,6 +500,10 @@ func decode(r dbread.ListAnnotationsRow) (*annotationsv1.Annotation, error) {
 			b.PageLaunch = d
 		case *annotationsv1.CookielessShiftDetails:
 			b.CookielessShift = d
+		case *annotationsv1.ReleaseDetails:
+			b.Release = d
+		case *annotationsv1.ContentLaunchDetails:
+			b.ContentLaunch = d
 		}
 	}
 	if r.ChartQuery != nil {
@@ -482,6 +532,10 @@ func detailsMessage(origin annotationsv1.Origin) proto.Message {
 		return &annotationsv1.PageLaunchDetails{}
 	case annotationsv1.Origin_ORIGIN_COOKIELESS_SHIFT:
 		return &annotationsv1.CookielessShiftDetails{}
+	case annotationsv1.Origin_ORIGIN_RELEASE:
+		return &annotationsv1.ReleaseDetails{}
+	case annotationsv1.Origin_ORIGIN_CONTENT_LAUNCH:
+		return &annotationsv1.ContentLaunchDetails{}
 	case annotationsv1.Origin_ORIGIN_PERSON, annotationsv1.Origin_ORIGIN_BURST:
 		// A person's note has no details, and a burst's are in the burst column.
 	}

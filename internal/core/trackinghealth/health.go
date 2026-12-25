@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/pug-sh/pug/internal/core/releases"
 	chdb "github.com/pug-sh/pug/internal/deps/clickhouse"
 	"github.com/pug-sh/pug/internal/deps/telemetry"
 	healthv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/trackinghealth/v1"
@@ -23,11 +25,13 @@ import (
 )
 
 const (
-	// window is how far back a check looks, before the request.
+	// window is how far back a check looks, before the request, unless its kind
+	// says otherwise.
 	window = 30 * 24 * time.Hour
 	// checkTimeout is the longest one check may take. A slower one answers
-	// UNKNOWN, and the others still run, all within the minute a client waits.
-	checkTimeout = 15 * time.Second
+	// UNKNOWN, and the others still run, all with time to spare in the minute a
+	// client waits.
+	checkTimeout = 11 * time.Second
 	// readMaxMemory is the max_memory_usage, in bytes, of each check's read.
 	readMaxMemory = 2 << 30
 
@@ -70,28 +74,76 @@ type Project struct {
 
 // Service runs the checks.
 type Service struct {
-	ch *chdb.Conn
+	ch       *chdb.Conn
+	releases releaseReader // nil on a server that names no new versions
+	running  sync.Map      // each project's *sharedRun, by the project's id
 }
 
-// NewService returns a Service reading ClickHouse through ch.
-func NewService(ch *chdb.Conn) *Service {
+// sharedRun is a run of a project's checks that other requests may wait for. Its
+// answer is set once done is closed.
+type sharedRun struct {
+	zone     string // the reporting zone it counts days in
+	done     chan struct{}
+	answered bool // false when its request ended first, or a check panicked
+	resp     *healthv1.GetTrackingHealthResponse
+	err      error
+}
+
+// NewService returns a Service reading ClickHouse through ch. The version that
+// went out before an event stopped comes from reader, which is nil on a server
+// that names none.
+func NewService(ch *chdb.Conn, reader *releases.Service) *Service {
 	if ch == nil {
 		panic("trackinghealth: ClickHouse is nil")
 	}
-	return &Service{ch: ch}
+	s := &Service{ch: ch}
+	if reader != nil { // a nil *releases.Service in the interface wouldn't be nil
+		s.releases = reader
+	}
+	return s
 }
 
 // Check runs every check over the window before now. One that fails answers
 // UNKNOWN; Check returns an error only when every one failed or ctx ended. It
-// logs and records each failure.
+// logs and records each failure. A project's checks run once at a time: whoever
+// asks for them in the same zone meanwhile gets the same answer, so nobody may
+// change it.
 func (s *Service) Check(ctx context.Context, p Project, now time.Time) (*healthv1.GetTrackingHealthResponse, error) {
+	own := &sharedRun{zone: p.Timezone, done: make(chan struct{})}
+	for {
+		v, running := s.running.LoadOrStore(p.ID, own)
+		if !running {
+			// Deferred, since a panic in a check is recovered from further up. The others then start again.
+			defer close(own.done)
+			defer s.running.Delete(p.ID)
+			own.resp, own.err = s.check(ctx, p, now)
+			own.answered = own.err == nil || ctx.Err() == nil
+			return own.resp, own.err
+		}
+		other := v.(*sharedRun)
+		select {
+		case <-other.done:
+		case <-ctx.Done():
+			err := fmt.Errorf("wait for the project's running checks: %w", ctx.Err())
+			slog.ErrorContext(ctx, "wait for a tracking health run", slogx.Error(err))
+			telemetry.RecordError(ctx, err)
+			return nil, err
+		}
+		if other.answered && other.zone == p.Timezone {
+			return other.resp, other.err
+		}
+	}
+}
+
+func (s *Service) check(ctx context.Context, p Project, now time.Time) (*healthv1.GetTrackingHealthResponse, error) {
 	to := now.Truncate(time.Millisecond)
-	r := reader{ch: s.ch, project: p, from: to.Add(-window), to: to}
+	r := reader{ch: s.ch, releases: s.releases, project: p, from: to.Add(-window), to: to}
 	checks, err := runChecks(ctx, []check{
 		{healthv1.TrackingCheckKind_TRACKING_CHECK_KIND_OLD_BROWSER_SDK, r.oldBrowserSDK},
 		{healthv1.TrackingCheckKind_TRACKING_CHECK_KIND_EMAIL_ADDRESSES, r.emailAddresses},
 		{healthv1.TrackingCheckKind_TRACKING_CHECK_KIND_CLOCKS_AHEAD, r.clocksAhead},
 		{healthv1.TrackingCheckKind_TRACKING_CHECK_KIND_BEFORE_PROJECT, r.beforeProject},
+		{healthv1.TrackingCheckKind_TRACKING_CHECK_KIND_STOPPED_EVENTS, r.stoppedEvents},
 	})
 	if err != nil {
 		return nil, err
@@ -109,8 +161,12 @@ type check struct {
 	run  func(context.Context) (*healthv1.TrackingCheck, error)
 }
 
+// errRecorded marks a check's failure that was logged and recorded where it
+// happened.
+var errRecorded = errors.New("recorded where it happened")
+
 // runChecks runs each check in turn, so that one that fails costs only its own
-// answer.
+// answer. It logs and records each failure that isn't errRecorded.
 func runChecks(ctx context.Context, checks []check) ([]*healthv1.TrackingCheck, error) {
 	out := make([]*healthv1.TrackingCheck, 0, len(checks))
 	var failed []error
@@ -118,8 +174,10 @@ func runChecks(ctx context.Context, checks []check) ([]*healthv1.TrackingCheck, 
 		answer, err := c.answer(ctx)
 		if err != nil {
 			err = fmt.Errorf("%v: %w", c.kind, err)
-			slog.ErrorContext(ctx, "run a tracking health check", slogx.Error(err))
-			telemetry.RecordError(ctx, err)
+			if !errors.Is(err, errRecorded) {
+				slog.ErrorContext(ctx, "run a tracking health check", slogx.Error(err))
+				telemetry.RecordError(ctx, err)
+			}
 			if ctx.Err() != nil {
 				return nil, err
 			}

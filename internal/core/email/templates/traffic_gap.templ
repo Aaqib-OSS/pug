@@ -1,7 +1,7 @@
 package templates
 
 templ TrafficGap(b Brand, a TrafficGapAlert) {
-	@Layout(b, a.Headline(), a.Summary(), "You get alerts for "+a.ProjectName+".", a.UnsubscribeURL) {
+	@Layout(b, english, a.Headline(), a.Summary(), a.Footer(), a.UnsubscribeURL) {
 		@Heading() {
 			{ a.Headline() }
 		}
@@ -14,6 +14,12 @@ templ TrafficGap(b Brand, a TrafficGapAlert) {
 		if a.LastVisitor() != "" {
 			@Paragraph() {
 				Last visitor: { a.LastVisitor() }
+			}
+		}
+		if a.ReleaseName != "" {
+			@Paragraph() {
+				{ "Last new version: " }
+				@ChartLink(a.ReleaseName, a.ChartURL, a.Released())
 			}
 		}
 		@Paragraph() {

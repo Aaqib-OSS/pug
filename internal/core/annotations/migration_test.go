@@ -620,6 +620,204 @@ func TestMigration043(t *testing.T) {
 	}
 }
 
+// 045 keeps the app that added a person's note, and whether an app chose its link. No app is behind a note written
+// before it, and none can be behind one pug wrote.
+func TestMigration045(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Postgres")
+	}
+	pg := testutil.SetupPostgres(t)
+	ctx := t.Context()
+	migrations := testutil.PostgresMigrations(t, pg)
+	if _, err := migrations.DownTo(ctx, 44); err != nil {
+		t.Fatalf("migrate down to 044: %v", err)
+	}
+	before := constraints(t, pg.PgW)
+
+	org, project := xid.New().String(), xid.New().String()
+	person, burst := xid.New().String(), xid.New().String()
+	customer, grant := xid.New().String(), xid.New().String()
+	at := time.Date(2026, 3, 9, 14, 0, 0, 0, time.UTC)
+	for _, s := range []struct {
+		sql  string
+		args []any
+	}{
+		{"insert into orgs (id, display_name) values ($1, 'org')", []any{org}},
+		{"insert into projects (id, org_id, display_name) values ($1, $2, 'project')", []any{project, org}},
+		{"insert into customers (id, display_name, email, password_hash, picture_uri) values ($1, 'Ada', 'ada@example.com', '', '')", []any{customer}},
+		{`insert into mcp_grants (id, customer_id, client_id, client_name, code_challenge, code_expires_at, code_hash, redirect_uri)
+			values ($1, $2, 'https://assistant.example.com/client.json', 'Assistant', 'challenge', $3, 'hash', 'https://assistant.example.com/callback')`,
+			[]any{grant, customer, at}},
+		{`insert into annotations (id, project_id, start_time, text, origin, uri)
+			values ($1, $2, $3, 'Shipped 2.0', 'ORIGIN_PERSON', 'https://example.com/releases/2.0')`, []any{person, project, at}},
+		{`insert into annotations (id, project_id, start_time, end_time, text, origin, burst, setup_key, new_since_time)
+			values ($1, $2, $3, $4, 'New visitors', 'ORIGIN_BURST', '{}', 'setup', $3)`,
+			[]any{burst, project, at, at.Add(time.Hour)}},
+	} {
+		if _, err := pg.PgW.Exec(ctx, s.sql, s.args...); err != nil {
+			t.Fatalf("seed %q: %v", s.sql, err)
+		}
+	}
+
+	if _, err := migrations.UpTo(ctx, 45); err != nil {
+		t.Fatalf("migrate up to 045: %v", err)
+	}
+	for name, id := range map[string]string{"the person's note": person, "the burst note": burst} {
+		var host string
+		var byClient bool
+		if err := pg.PgW.QueryRow(ctx, "select client_host, uri_set_by_client from annotations where id = $1", id).
+			Scan(&host, &byClient); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if host != "" || byClient {
+			t.Errorf("%s: client_host = %q, uri_set_by_client = %t; want none and false", name, host, byClient)
+		}
+	}
+	fullAccess := true
+	if err := pg.PgW.QueryRow(ctx, "select full_access from mcp_grants where id = $1", grant).Scan(&fullAccess); err != nil || fullAccess {
+		t.Errorf("a connection approved before 045: full_access = %t, %v; want false, since its page didn't ask", fullAccess, err)
+	}
+	setHost := "update annotations set client_host = 'assistant.example.com' where id = $1"
+	if _, err := pg.PgW.Exec(ctx, setHost, person); err != nil {
+		t.Errorf("an app behind the person's note: %v; want it stored", err)
+	}
+	var pgErr *pgconn.PgError
+	if _, err := pg.PgW.Exec(ctx, setHost, burst); !errors.As(err, &pgErr) || pgErr.ConstraintName != "annotations_client_host_person" {
+		t.Errorf("an app behind the burst note: %v; want annotations_client_host_person to refuse it", err)
+	}
+	byApp := xid.New().String()
+	if _, err := pg.PgW.Exec(ctx, `insert into annotations (id, project_id, start_time, text, origin, uri, client_host, uri_set_by_client)
+		values ($1, $2, $3, 'Shipped 2.1', 'ORIGIN_PERSON', 'https://chosen.example.com/2.1', 'assistant.example.com', true)`,
+		byApp, project, at); err != nil {
+		t.Fatalf("add a note with a link an app chose: %v", err)
+	}
+
+	if _, err := migrations.DownTo(ctx, 44); err != nil {
+		t.Fatalf("migrate down to 044 again: %v", err)
+	}
+	var kept int
+	if err := pg.PgW.QueryRow(ctx, "select count(*) from annotations").Scan(&kept); err != nil || kept != 3 {
+		t.Errorf("notes after 045's down = %d, %v; want all 3", kept, err)
+	}
+	// Without its mark, the dashboard would ask for the icon of the site an app chose.
+	for id, want := range map[string]string{person: "https://example.com/releases/2.0", byApp: ""} {
+		var uri string
+		if err := pg.PgW.QueryRow(ctx, "select uri from annotations where id = $1", id).Scan(&uri); err != nil || uri != want {
+			t.Errorf("a note's link after 045's down = %q, %v; want %q", uri, err, want)
+		}
+	}
+	if after := constraints(t, pg.PgW); !maps.Equal(after, before) {
+		t.Errorf("constraints after 045's down = %v, want 044's %v", after, before)
+	}
+	var left int
+	if err := pg.PgW.QueryRow(ctx, `select count(*) from information_schema.columns
+		where table_schema = current_schema() and column_name in ('client_host', 'uri_set_by_client', 'full_access')`).
+		Scan(&left); err != nil || left != 0 {
+		t.Errorf("columns left after 045's down = %d, %v; want none", left, err)
+	}
+	if _, err := migrations.UpTo(ctx, 45); err != nil {
+		t.Fatalf("migrate up to 045 again: %v", err)
+	}
+}
+
+// 050 lets pug write notes of a new version, and 051 of new content.
+func TestMigration050(t *testing.T) {
+	testOneMoreOrigin(t, 50, noteKind{"ORIGIN_COOKIELESS_SHIFT", "project"}, noteKind{"ORIGIN_RELEASE", "app:2.4.0"})
+}
+
+func TestMigration051(t *testing.T) {
+	testOneMoreOrigin(t, 51, noteKind{"ORIGIN_RELEASE", "app:2.4.0"}, noteKind{"ORIGIN_CONTENT_LAUNCH", "content:0"})
+}
+
+type noteKind struct{ origin, groupKey string }
+
+// testOneMoreOrigin checks a migration that lets pug write notes of one more origin, newer, each with details and a
+// grouping key as 041's origins have. Its down deletes those notes, keeps one of an older origin and restores the checks.
+func testOneMoreOrigin(t *testing.T, version int64, older, newer noteKind) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("requires Postgres")
+	}
+	pg := testutil.SetupPostgres(t)
+	ctx := t.Context()
+	migrations := testutil.PostgresMigrations(t, pg)
+	if _, err := migrations.DownTo(ctx, version-1); err != nil {
+		t.Fatalf("migrate down to %03d: %v", version-1, err)
+	}
+	before := constraints(t, pg.PgW)
+
+	org, project := xid.New().String(), xid.New().String()
+	at := time.Date(2026, 3, 9, 0, 0, 0, 0, time.UTC)
+	for _, s := range []struct {
+		sql  string
+		args []any
+	}{
+		{"insert into orgs (id, display_name) values ($1, 'org')", []any{org}},
+		{"insert into projects (id, org_id, display_name) values ($1, $2, 'project')", []any{project, org}},
+	} {
+		if _, err := pg.PgW.Exec(ctx, s.sql, s.args...); err != nil {
+			t.Fatalf("seed %q: %v", s.sql, err)
+		}
+	}
+	// insert writes a day-long note of origin.
+	insert := func(origin string, details, groupKey *string) (string, error) {
+		id := xid.New().String()
+		_, err := pg.PgW.Exec(ctx, `insert into annotations
+			(id, project_id, start_time, end_time, text, origin, details, group_key)
+			values ($1, $2, $3, $4, 'note', $5, $6::text::jsonb, $7)`,
+			id, project, at, at.Add(24*time.Hour), origin, details, groupKey)
+		return id, err
+	}
+	empty := "{}"
+	kept, err := insert(older.origin, &empty, &older.groupKey)
+	if err != nil {
+		t.Fatalf("an %s note at %03d: %v; want it stored", older.origin, version-1, err)
+	}
+	// Postgres applies a table's checks in the order of their names, so the old details check refuses it first.
+	var pgErr *pgconn.PgError
+	if _, err := insert(newer.origin, &empty, &newer.groupKey); !errors.As(err, &pgErr) || pgErr.ConstraintName != "annotations_details_kind" {
+		t.Fatalf("an %s note at %03d: %v; want annotations_details_kind to refuse it", newer.origin, version-1, err)
+	}
+
+	if _, err := migrations.UpTo(ctx, version); err != nil {
+		t.Fatalf("migrate up to %03d: %v", version, err)
+	}
+	gone, err := insert(newer.origin, &empty, &newer.groupKey)
+	if err != nil {
+		t.Fatalf("an %s note: %v; want it stored", newer.origin, err)
+	}
+	for _, c := range []struct {
+		name, origin      string
+		details, groupKey *string
+		constraint        string
+	}{
+		{"the newer with no details", newer.origin, nil, &newer.groupKey, "annotations_details_kind"},
+		{"the newer with no group key", newer.origin, &empty, nil, "annotations_group_key_kind"},
+		{"the older with no details", older.origin, nil, &older.groupKey, "annotations_details_kind"},
+		{"an origin the list lacks", "ORIGIN_FUTURE", nil, nil, "annotations_origin_check"},
+	} {
+		_, err := insert(c.origin, c.details, c.groupKey)
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != c.constraint {
+			t.Errorf("%s: %v; want %s to refuse it", c.name, err, c.constraint)
+		}
+	}
+
+	if _, err := migrations.DownTo(ctx, version-1); err != nil {
+		t.Fatalf("migrate down to %03d again: %v", version-1, err)
+	}
+	var olderNotes, newerNotes int
+	if err := pg.PgW.QueryRow(ctx, "select count(*) filter (where id = $1), count(*) filter (where id = $2) from annotations",
+		kept, gone).Scan(&olderNotes, &newerNotes); err != nil || olderNotes != 1 || newerNotes != 0 {
+		t.Errorf("after the down, notes of the older origin = %d and of the newer = %d, %v; want 1 and 0", olderNotes, newerNotes, err)
+	}
+	if after := constraints(t, pg.PgW); !maps.Equal(after, before) {
+		t.Errorf("constraints after the down = %v, want those before the up %v", after, before)
+	}
+	if _, err := migrations.UpTo(ctx, version); err != nil {
+		t.Fatalf("migrate up to %03d again: %v", version, err)
+	}
+}
+
 // constraints maps each constraint on annotations to its definition.
 func constraints(t *testing.T, pg *pgxpool.Pool) map[string]string {
 	t.Helper()

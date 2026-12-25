@@ -17,6 +17,7 @@ body { margin:0; padding:0; background-color:` + ColorBackground + `; }
 .list { margin:0 0 16px 20px; padding:0; }
 .item { font-family:` + FontSans + `; font-size:16px; line-height:1.55; color:` + ColorForeground + `; margin:0 0 4px; }
 .muted { font-family:` + FontSans + `; font-size:13px; line-height:1.5; color:` + ColorMutedForeground + `; }
+.plain { color:inherit; text-decoration:none; }
 .btn-cell { border-radius:12px; }
 .btn { display:block; font-family:` + FontSans + `; font-size:14px; line-height:20px; font-weight:500; color:` + ColorPrimaryForeground + `; background-color:` + ColorPrimary + `; text-decoration:none; text-align:center; padding:8px 22px; border-radius:12px; }
 .chip { font-family:` + FontMono + `; font-size:13px; color:` + ColorForeground + `; background-color:` + ColorMutedBackground + `; border-radius:8px; padding:10px 12px; word-break:break-all; }
@@ -31,9 +32,21 @@ body { margin:0; padding:0; background-color:` + ColorBackground + `; }
 .gap { background-color:` + ColorFallBackground + `; }
 .gap-first { border-top-left-radius:6px; }
 .gap-last { border-top-right-radius:6px; }
+.day-foot { border-bottom:1px solid ` + ColorBorder + `; }
 .column { font-size:0; line-height:0; background-color:` + ColorChart + `; }
 .column-fall { background-color:` + ColorFall + `; }
 .column-end { border-radius:3px 3px 0 0; }
+.part { margin:0 0 20px; }
+.part-title { font-family:` + FontSans + `; font-size:16px; line-height:22px; font-weight:500; color:` + ColorHeading + `; padding-bottom:6px; }
+.part-head { font-family:` + FontSans + `; font-size:12px; line-height:18px; color:` + ColorMutedForeground + `; padding-bottom:6px; white-space:nowrap; }
+.row { font-family:` + FontSans + `; font-size:15px; line-height:21px; color:` + ColorHeading + `; border-top:1px solid ` + ColorBorder + `; }
+.row-count { padding:8px 0; }
+.row-told { padding:9px 0 0; }
+.row-name { padding-right:8px; word-break:break-word; }
+.row-number { white-space:nowrap; }
+.row-usual { color:` + ColorMutedForeground + `; }
+.row-about { font-family:` + FontSans + `; font-size:14px; line-height:20px; color:` + ColorMutedForeground + `; padding:0 0 9px; }
+.row-steady { padding:6px 0 4px; }
 .footer { padding:16px 4px 0; }
 @media (max-width:600px) {
   .container { padding:16px 12px; }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/pug-sh/pug/internal/core/annotations"
 	"github.com/pug-sh/pug/internal/core/insights"
+	"github.com/pug-sh/pug/internal/core/releases"
 	"github.com/pug-sh/pug/internal/deps/telemetry"
 	commonv1 "github.com/pug-sh/pug/internal/gen/proto/common/v1"
 	annotationsv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1"
@@ -32,7 +33,7 @@ var ErrTooEarly = errors.New("findings: under a minute of the window has passed"
 const (
 	// defaultBaselineWindows is how many earlier windows a request that doesn't say compares with.
 	defaultBaselineWindows = 4
-	// shownValues is how many values a property lists, and maxControls how many a lead does.
+	// shownValues is how many values a property lists in Explain, and maxControls how many a lead does.
 	shownValues = 5
 	maxControls = 3
 	// minControlShare is the least part of the baseline a control has to be.
@@ -43,55 +44,101 @@ const (
 	firstDayLookback = 28
 )
 
-// counter counts events as their charts do. It is *insights.Executor, but in tests.
+// versions are properties that a browser's or a phone's own update changes, so one of them is often
+// what moved furthest from the whole, and says little about why. They are listed after the rest,
+// and never lead.
+var versions = []string{"$browserVersion", "$osVersion", "$screenSize"}
+
+// counter counts events, or the people who did them, as their charts do. It is *insights.Executor,
+// but in tests.
 type counter interface {
 	CountWindows(ctx context.Context, projectID string, req *insightsv1.QueryRequest, series *insights.SeriesValue, windows []insights.TimeWindow, now time.Time) ([]int64, error)
 	CountDimensions(ctx context.Context, projectID string, req *insightsv1.QueryRequest, series *insights.SeriesValue, selected insights.TimeWindow, baseline, apart []insights.TimeWindow, moved, largest int, whole insights.ValueCount, now time.Time) (insights.ValueCount, []insights.DimensionCounts, error)
+	Total(ctx context.Context, projectID string, req *insightsv1.QueryRequest, window insights.TimeWindow, now time.Time) (value float64, ok bool, err error)
 	DailyCounts(ctx context.Context, projectID, kind string, span insights.TimeWindow) ([]insights.DayCount, error)
 	NewestEvent(ctx context.Context, projectID string, now time.Time) (time.Time, bool, error)
 }
 
 // Service computes findings.
 type Service struct {
-	counts counter
-	notes  noteLister
+	counts   counter
+	notes    noteReader
+	releases releaseReader
 }
 
 // NewService returns a Service that counts through x, whose rollups serve a finding as they do
-// its chart, and reads the notes near a window from notes.
-func NewService(x *insights.Executor, notes *annotations.Service) *Service {
+// its chart, and reads the notes near a window from notes. The new versions near it come from
+// reader, which is nil on a server that names none.
+func NewService(x *insights.Executor, notes *annotations.Service, reader *releases.Service) *Service {
 	if x == nil {
 		panic("findings: executor is nil")
 	}
 	if notes == nil {
 		panic("findings: notes service is nil")
 	}
-	return &Service{counts: x, notes: notes}
+	s := &Service{counts: x, notes: notes}
+	if reader != nil { // a nil *releases.Service in the interface wouldn't be nil
+		s.releases = reader
+	}
+	return s
 }
 
-// Explain compares one window of a chart with the weeks before it. timezone is the project's,
-// empty for UTC. It fails with ErrTooEarly, with insights.ErrTooManyRows, or with an
-// insights.InvalidQueryError for a filter the chart would refuse too.
+// Explain compares one window of a chart with the weeks before it: the window req names, or the one
+// after the note it names. timezone is the project's, empty for UTC. It fails with ErrTooEarly, with
+// insights.ErrTooManyRows, or with an insights.InvalidQueryError for a filter the chart would refuse
+// too; and for a note, with annotations.ErrNotFound, or with a *NoteError when there is nothing to
+// compare. The finding names the new versions that went out near the window too.
 func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *findingsv1.ExplainRequest, now time.Time) (*findingsv1.Finding, error) {
-	loc, err := tzx.Load(timezone)
+	finding, err := s.Count(ctx, projectID, timezone, req, now, shownValues)
 	if err != nil {
-		slog.ErrorContext(ctx, "a project's time zone failed to load", slogx.Error(err), slog.String("project_id", projectID))
-		telemetry.RecordError(ctx, err)
+		return nil, err
+	}
+	r := finding.GetTimeRange()
+	near, err := s.releasesNear(ctx, projectID, insights.TimeWindow{From: r.GetFrom().AsTime(), To: r.GetTo().AsTime()})
+	if err != nil {
+		return nil, fmt.Errorf("explain: %w", err)
+	}
+	finding.SetReleases(near)
+	return finding, nil
+}
+
+// Count is Explain without the new versions, for a caller that says how many values each property
+// lists. With 0 it leaves out the read of which values moved, the one that takes longest, so the
+// finding has no dimensions and no lead.
+func (s *Service) Count(ctx context.Context, projectID, timezone string, req *findingsv1.ExplainRequest, now time.Time, values int) (*findingsv1.Finding, error) {
+	loc, err := location(ctx, projectID, timezone)
+	if err != nil {
 		return nil, fmt.Errorf("explain: %w", err)
 	}
 	now = now.Truncate(time.Millisecond) // as fine as an event's time, so the window reads the same again
-	window := insights.TimeWindow{From: req.GetTimeRange().GetFrom().AsTime(), To: req.GetTimeRange().GetTo().AsTime()}
-	if window.To.After(now) {
-		window.To = now
-	}
-	if window.To.Sub(window.From) < time.Minute {
-		return nil, ErrTooEarly
-	}
 	n := int(req.GetBaselineWindowCount())
 	if n == 0 {
 		n = defaultBaselineWindows
 	}
-	weeks := baselineWeeks(window, n, loc)
+	var window insights.TimeWindow
+	var weeks []week
+	var noteSpec *insightsv1.InsightQuerySpec
+	if req.HasAnnotationId() {
+		note, err := s.notes.Get(ctx, projectID, req.GetAnnotationId())
+		if err != nil {
+			return nil, fmt.Errorf("explain: %w", err)
+		}
+		if window, weeks, err = aroundNote(note, n, now, loc); err != nil {
+			return nil, err
+		}
+		if req, noteSpec, err = s.chartFor(ctx, projectID, req, note, insights.TimeWindow{From: weeks[n-1].window.From, To: window.To}); err != nil {
+			return nil, fmt.Errorf("explain: %w", err)
+		}
+	} else {
+		window = insights.TimeWindow{From: req.GetTimeRange().GetFrom().AsTime(), To: req.GetTimeRange().GetTo().AsTime()}
+		if window.To.After(now) {
+			window.To = now
+		}
+		if window.To.Sub(window.From) < time.Minute {
+			return nil, ErrTooEarly
+		}
+		weeks = baselineWeeks(window, n, loc)
+	}
 
 	chart := insightsv1.QueryRequest_builder{Spec: req.GetSpec(), Granularity: req.GetGranularity().Enum(), Timezone: &timezone}.Build()
 	var series *insights.SeriesValue
@@ -103,8 +150,8 @@ func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *
 		windows = append(windows, w.window)
 	}
 	var counts []int64
+	var since time.Time
 	var notes []*annotationsv1.Annotation
-	var days []insights.DayCount
 	var newest time.Time
 	var anyEvent bool
 	eg, egCtx := errgroup.WithContext(ctx)
@@ -113,28 +160,18 @@ func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *
 		return err
 	})
 	eg.Go(func() (err error) {
-		kind := req.GetSpec().GetEvents()[0].GetEvent().GetKind()
-		lookback := insights.TimeWindow{From: weeks[n-1].window.From.AddDate(0, 0, -firstDayLookback), To: window.From}
-		days, err = s.counts.DailyCounts(egCtx, projectID, kind, lookback)
+		since, notes, err = s.history(egCtx, projectID, req.GetSpec().GetEvents()[0].GetEvent().GetKind(), window, weeks)
 		return err
 	})
 	eg.Go(func() (err error) {
 		newest, anyEvent, err = s.counts.NewestEvent(egCtx, projectID, now)
 		return err
 	})
-	eg.Go(func() (err error) {
-		span := insights.TimeWindow{From: weeks[n-1].window.From, To: window.To}
-		if early := window.From.Add(-nearbyBefore); early.Before(span.From) {
-			span.From = early
-		}
-		notes, err = listNotes(egCtx, s.notes, projectID, span)
-		return err
-	})
 	if err := eg.Wait(); err != nil {
 		return nil, fmt.Errorf("explain: %w", err)
 	}
 
-	leaveOut(weeks, counts[1:], dataFrom(days, window.From), notes)
+	leaveOut(weeks, counts[1:], since, notes)
 	var kept, apart []insights.TimeWindow
 	var keptCounts []int64
 	var keptTotal int64
@@ -149,9 +186,12 @@ func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *
 	}
 	// How the chart moved, so that the read can pick the values that moved least like it.
 	charted := insights.ValueCount{Count: counts[0], Baseline: keptTotal}
-	total, dims, err := s.counts.CountDimensions(ctx, projectID, chart, series, window, kept, apart, shownValues, maxControls+1, charted, now)
-	if err != nil {
-		return nil, fmt.Errorf("explain: %w", err)
+	total, dims := charted, []insights.DimensionCounts(nil)
+	if values > 0 {
+		total, dims, err = s.counts.CountDimensions(ctx, projectID, chart, series, window, kept, apart, values, maxControls+1, charted, now)
+		if err != nil {
+			return nil, fmt.Errorf("explain: %w", err)
+		}
 	}
 	if series != nil {
 		// Its bar can hold events stored twice, which the rows below count once, and while the
@@ -160,10 +200,13 @@ func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *
 		dims = slices.DeleteFunc(dims, func(d insights.DimensionCounts) bool { return d.Property == series.Property })
 	}
 
-	observed := whole{total, len(kept), charted}.observe(dims, keptCounts)
+	people := req.GetSpec().GetEvents()[0].GetAggregation() == insightsv1.AggregationType_AGGREGATION_TYPE_UNIQUE_USERS
+	all := whole{total, len(kept), charted, people}
+	observed := all.observe(dims, keptCounts)
 	near, listed := nearby(notes, window)
 	finding := findingsv1.Finding_builder{
 		Spec:        req.GetSpec(),
+		NoteSpec:    noteSpec,
 		Series:      req.GetSeries(),
 		Granularity: req.GetGranularity().Enum(),
 		TimeZone:    proto.String(loc.String()),
@@ -172,10 +215,11 @@ func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *
 		ComputeTime: timestamppb.New(now),
 		Observed:    observed,
 		Nearby:      listed,
-		Hypotheses:  hypotheses(observed, near, req.GetSpec().GetEvents()[0].GetEvent().GetKind()),
+		Hypotheses:  hypotheses(observed, near, versionsOut(notes), req.GetSpec().GetEvents()[0].GetEvent().GetKind()),
 	}
 	for i, w := range weeks {
-		b := findingsv1.BaselineWindow_builder{TimeRange: timeRange(w.window), EventCount: &counts[i+1]}
+		b := findingsv1.BaselineWindow_builder{TimeRange: timeRange(w.window)}
+		b.EventCount, b.UserCount = all.fields(counts[i+1])
 		if w.exclusion != findingsv1.Exclusion_EXCLUSION_UNSPECIFIED {
 			b.Exclusion = w.exclusion.Enum()
 		}
@@ -190,6 +234,16 @@ func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *
 	return finding.Build(), nil
 }
 
+// location returns the time zone of a project, UTC when timezone is empty.
+func location(ctx context.Context, projectID, timezone string) (*time.Location, error) {
+	loc, err := tzx.Load(timezone)
+	if err != nil {
+		slog.ErrorContext(ctx, "a project's time zone failed to load", slogx.Error(err), slog.String("project_id", projectID))
+		telemetry.RecordError(ctx, err)
+	}
+	return loc, err
+}
+
 func timeRange(w insights.TimeWindow) *commonv1.TimeRange {
 	return commonv1.TimeRange_builder{From: timestamppb.New(w.From), To: timestamppb.New(w.To)}.Build()
 }
@@ -197,11 +251,21 @@ func timeRange(w insights.TimeWindow) *commonv1.TimeRange {
 // whole is everything a finding counts, which each property splits by its values: total.Count in
 // the window and total.Baseline over all the baseline windows, of which there are windows.
 // charted is the same two as the chart counts them, which the read picked its values by: events
-// that came in between the reads are in total alone.
+// that came in between the reads are in total alone. With people it counts who did the event, and
+// one person can have several values, so the parts overlap.
 type whole struct {
 	total   insights.ValueCount
 	windows int
 	charted insights.ValueCount
+	people  bool
+}
+
+// fields returns n as a message's event_count and user_count, of which a finding fills one.
+func (w whole) fields(n int64) (events, users *int64) {
+	if w.people {
+		return nil, &n
+	}
+	return &n, nil
 }
 
 func (w whole) baseline(n int64) float64 { return float64(n) / float64(max(w.windows, 1)) }
@@ -210,11 +274,11 @@ func (w whole) change(v insights.ValueCount) float64 {
 	return float64(v.Count) - w.baseline(v.Baseline)
 }
 
-// excess is how many events v is off what the chart's change predicts for a value of its size:
-// what it would have if it had moved as the chart's count did. It is 0 without a baseline to tell
-// its size. CountDimensions picks the values furthest off by the same arithmetic, to the bit; the
-// conversion rounds the product before the difference, which Go may otherwise fuse into one
-// rounding.
+// excess is how many events, or people, v is off what the chart's change predicts for a value of
+// its size: what it would have if it had moved as the chart's count did. It is 0 without a baseline
+// to tell its size. CountDimensions picks the values furthest off by the same arithmetic, to the
+// bit; the conversion rounds the product before the difference, which Go may otherwise fuse into
+// one rounding.
 func (w whole) excess(v insights.ValueCount) float64 {
 	if w.charted.Baseline == 0 {
 		return 0
@@ -225,12 +289,12 @@ func (w whole) excess(v insights.ValueCount) float64 {
 
 func (w whole) valueChange(v insights.ValueCount) *findingsv1.ValueChange {
 	out := findingsv1.ValueChange_builder{
-		Value:      &v.Value,
-		EventCount: &v.Count,
-		Baseline:   proto.Float64(w.baseline(v.Baseline)),
-		Change:     proto.Float64(w.change(v)),
+		Value:    &v.Value,
+		Baseline: proto.Float64(w.baseline(v.Baseline)),
+		Change:   proto.Float64(w.change(v)),
 	}
-	if all := w.change(w.total); all != 0 {
+	out.EventCount, out.UserCount = w.fields(v.Count)
+	if all := w.change(w.total); all != 0 && !w.people {
 		out.ChangeShare = proto.Float64(w.change(v) / all)
 	}
 	return out.Build()
@@ -238,15 +302,15 @@ func (w whole) valueChange(v insights.ValueCount) *findingsv1.ValueChange {
 
 func (w whole) observe(dims []insights.DimensionCounts, kept []int64) *findingsv1.Observed {
 	out := findingsv1.Observed_builder{
-		EventCount: &w.total.Count,
-		Baseline:   proto.Float64(w.baseline(w.total.Baseline)),
-		Change:     proto.Float64(w.change(w.total)),
+		Baseline: proto.Float64(w.baseline(w.total.Baseline)),
+		Change:   proto.Float64(w.change(w.total)),
 	}
+	out.EventCount, out.UserCount = w.fields(w.total.Count)
 	if w.total.Baseline > 0 {
 		out.ChangeRatio = proto.Float64(w.change(w.total) / w.baseline(w.total.Baseline))
 	}
 	if len(kept) > 0 {
-		out.Usual = proto.Bool(usual(w.total.Count, kept))
+		out.Usual = proto.Bool(Usual(w.total.Count, kept))
 	}
 
 	// A property no event has says nothing.
@@ -257,13 +321,20 @@ func (w whole) observe(dims []insights.DimensionCounts, kept []int64) *findingsv
 	for _, d := range dims {
 		leads[d.Property] = w.lead(d)
 	}
+	isVersion := func(d insights.DimensionCounts) bool { return slices.Contains(versions, d.Property) }
 	slices.SortStableFunc(dims, func(a, b insights.DimensionCounts) int {
+		if isVersion(a) != isVersion(b) {
+			if isVersion(a) {
+				return 1
+			}
+			return -1
+		}
 		return cmp.Compare(math.Abs(w.excess(leads[b.Property])), math.Abs(w.excess(leads[a.Property])))
 	})
 	for _, d := range dims {
 		out.Dimensions = append(out.Dimensions, w.dimension(d))
 	}
-	if len(dims) > 0 {
+	if len(dims) > 0 && !isVersion(dims[0]) {
 		// Under half an event off is rounding.
 		if d := dims[0]; math.Abs(w.excess(leads[d.Property])) >= 0.5 {
 			out.Lead = w.leadWithControls(d, leads[d.Property])
@@ -303,7 +374,7 @@ func (w whole) dimension(d insights.DimensionCounts) *findingsv1.DimensionChange
 		rest.Count -= v.Count
 		rest.Baseline -= v.Baseline
 	}
-	if rest.Count != 0 || rest.Baseline != 0 {
+	if !w.people && (rest.Count != 0 || rest.Baseline != 0) {
 		out.Other = w.valueChange(rest)
 		out.Other.ClearValue()
 	}

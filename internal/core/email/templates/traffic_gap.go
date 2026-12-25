@@ -32,7 +32,12 @@ type TrafficGapAlert struct {
 	FirstDay           time.Time
 	// When the last half hour with a visitor starts, in the project's zone, and
 	// zero for such a note.
-	LastVisitorTime          time.Time
+	LastVisitorTime time.Time
+	// The new version that went out last before the fall: a website's hostname, or
+	// an app's version and platform, both of which a stranger can make up. And when
+	// pug first saw it, in the project's zone. Empty when pug saw none.
+	ReleaseName              string
+	ReleaseTime              time.Time
 	ChartURL, UnsubscribeURL string
 }
 
@@ -48,12 +53,12 @@ func (a TrafficGapAlert) Headline() string {
 
 // Summary is what follows the headline, and the preview an inbox shows.
 func (a TrafficGapAlert) Summary() string {
-	usually := fmt.Sprintf("Usually about %s a day.", count(a.UsualDailyVisitorCount))
+	usually := fmt.Sprintf("Usually about %s a day.", Count(a.UsualDailyVisitorCount))
 	first, second := a.FirstWindowVisitorCount, a.SecondWindowVisitorCount
 	if first == 0 && second == 0 {
 		return usually // The headline says there were none.
 	}
-	before, after := count(first)+" visitors", count(second)
+	before, after := Count(first)+" visitors", Count(second)
 	switch first {
 	case 0:
 		before = "No visitors"
@@ -72,17 +77,36 @@ func (a TrafficGapAlert) LastVisitor() string {
 	if a.LastVisitorTime.IsZero() {
 		return ""
 	}
-	zone := a.LastVisitorTime.Format("MST")
-	if strings.HasPrefix(zone, "+") || strings.HasPrefix(zone, "-") {
-		zone = a.LastVisitorTime.Format("UTC-07:00") // The zone has no short name.
-	}
-	return a.LastVisitorTime.Format("Mon, Jan 2, around 3:04 PM ") + zone
+	return moment(a.LastVisitorTime)
 }
 
-// count writes n as a reader expects it, 12,400 for 12400.
-func count(n int64) string {
+// Released is what follows the name of the version that went out last before the
+// fall: when that was.
+func (a TrafficGapAlert) Released() string { return ", " + moment(a.ReleaseTime) }
+
+// moment is a time that pug knows to half an hour or less. It names the zone.
+func moment(t time.Time) string {
+	return t.Format("Mon, Jan 2, around 3:04 PM ") + zoneName(t)
+}
+
+// Footer says why someone gets this email.
+func (a TrafficGapAlert) Footer() string {
+	return fmt.Sprintf("You get an email when visitors to %s fall far below usual.", a.ProjectName)
+}
+
+// zoneName is the short name of t's zone, or its offset when it has none.
+func zoneName(t time.Time) string {
+	name := t.Format("MST")
+	if strings.HasPrefix(name, "+") || strings.HasPrefix(name, "-") {
+		return t.Format("UTC-07:00")
+	}
+	return name
+}
+
+// Count writes n as a reader expects it, 12,400 for 12400.
+func Count(n int64) string {
 	if n < 1000 {
 		return strconv.FormatInt(n, 10)
 	}
-	return fmt.Sprintf("%s,%03d", count(n/1000), n%1000)
+	return fmt.Sprintf("%s,%03d", Count(n/1000), n%1000)
 }

@@ -1,12 +1,13 @@
 # The notes pass
 
-Status: built, with five sources, traffic sources, traffic gaps, milestones, page launches and
-cookieless shifts, each off by default.
+Status: built, with seven sources, traffic sources, traffic gaps, milestones, page launches, new
+content, cookieless shifts and new versions, each off by default.
 
 `pug cron notes` writes chart notes about a project's own traffic: a referrer that brought far more
 visitors than usual, visitors that fell far below usual for two days, a milestone such as the
-project's best day yet, a new page that drew many visitors, or a share of cookieless visitors that
-moved far. Each kind of note is a source.
+project's best day yet, a new page or new content in an app that drew many visitors, or a share of
+cookieless visitors that moved far. It also notes when a new version of the project's website or app
+went out. Each kind of note is a source.
 Burst notes, about automated traffic, have a pass of their own, `pug cron bursts`
 ([annotations.md](annotations.md)).
 
@@ -32,8 +33,9 @@ Each pass:
    note is no longer today or yesterday.
 2. Reads the live projects, each with its reporting zone and when it was created. A zone this
    server can't load is UTC, with a warning that names the project.
-3. Runs each source over them. A source that fails has logged and recorded its failure, and the
-   next one still runs.
+3. Runs each source over them, one after the other. New content comes behind the other sources of
+   new notes, since its reads are the heaviest and all of them share the 3 minutes. A source that
+   fails has logged and recorded its failure, and the next one still runs.
 4. Logs one line for each source: its switch, and what it counted (candidates, notes written,
    notes extended, skips).
 
@@ -50,8 +52,8 @@ writes it: `annotations_span_length` holds every note but a burst note to a minu
 
 No source looks at another's notes, so one surge can get several, each saying something
 different: a traffic source note says who sent the visitors, a best day note that the day is a
-record, a first AI visit note that AI assistants have begun to send visitors, and a page launch
-note which page took off.
+record, a first AI visit note that AI assistants have begun to send visitors, and a page launch or
+content launch note what took off.
 
 Each note a source writes, or would write, gets a log line with its project, its origin, its start
 and end, and a digest of its group key: the first 12 hex digits of the key's sha256. A key can hold
@@ -63,18 +65,21 @@ A visitor is a distinct id in the rollup's rows with `bot = 0`. Cookieless ids c
 where many visitors reject consent, a note's count can be higher than the default chart's, which
 leaves cookieless ids out.
 
-For traffic sources, first AI visits and page launches, each pass judges yesterday, up to its end,
-and then today. So the visitors who come in a day's last 5 minutes, after that day's last pass,
-count the next day, and a day that meets a source's rule only then gets its note. Best days run at
-least 65 minutes behind, so a day's last visitors are counted before the next day is judged.
+For traffic sources, first AI visits, page launches and new content, each pass judges yesterday, up
+to its end, and then today. So the visitors who come in a day's last 5 minutes, after that day's
+last pass, count the next day, and a day that meets a source's rule only then gets its note. Best
+days run at least 65 minutes behind, so a day's last visitors are counted before the next day is
+judged.
 
 ## Traffic sources
 
 A traffic source note (`ORIGIN_TRAFFIC_SOURCE`, group key `referrer:<domain>`) says that a referrer
 domain brought a project far more visitors in a day than on its usual day, and what they did: "64
 visitors from news.example.com on Mar 4, usually about 1 a day. 6 of them (9%) took a next step
-within a day, against a usual 10%. Top landing page: /blog/launch. Campaign: spring (newsletter,
-email)." Its emoji is a megaphone (U+1F4E3), in the Traffic category.
+within a day, on top of the usual 2 in that time. Top landing page: /blog/launch. Campaign: spring
+(newsletter, email)." Its emoji is a megaphone (U+1F4E3), in the Traffic category. `pug cron alerts`
+emails the project's people about one that is big for the project, while its visitors still come
+([alerts.md](alerts.md), "Which surges").
 
 **Days.** A project's days are its reporting zone's (`""` is UTC). A day starts at local midnight,
 or at the start of the UTC half hour holding it when the zone's offset isn't a whole number of half
@@ -192,7 +197,7 @@ ingest didn't tag as a bot's, by fixed rules (`outcome.go`):
   browser SDKs send. A link that shares the page by email, text message or WhatsApp names nobody, so
   a click on it never counts, even when its text is "WhatsApp". A public Telegram name isn't such a
   contact either, nor is the invite to a WhatsApp group. A Telegram group's invite reads as a number
-  does, so it counts. For the 28 days after a site starts sending `href`, the usual share still
+  does, so it counts. For the 28 days after a site starts sending `href`, the usual number still
   misses some of these clicks;
 - a form that isn't for signing in or out or for searching, which visitors do with no step toward
   anything. Pug judges it by its page's path and its action's, read word by word, so a form on
@@ -201,13 +206,27 @@ ingest didn't tag as a bot's, by fixed rules (`outcome.go`):
 A visitor took one when it came within a day of their first page view from the domain over the
 note's span. The visitors are distinct ids, as in the note's own count, but a step is matched to
 them by person, through `identity_union` as funnels do (`insights.md`, "Identity Resolution"):
-`identify()` gives a visitor another id, and a site sends most sign-ups and purchases under it. The
-usual share is the project's: its visitors over the 28 days before the note started, each from their
-first page view of those days. As with the usual day, a page view dated before the project was
-created doesn't count: an import that brought no next steps would make any surge look better than
-usual. Pug counts them once, when the note starts, and keeps the counts, so a pass that writes a note
-again recounts only its own visitors. A note written before pug counted next steps gets the usual
-counts of its start the next time a pass writes it.
+`identify()` gives a visitor another id, and a site sends most sign-ups and purchases under it.
+
+Beside them, a note says how many of the project's visitors, from any source, usually take a next
+step in as much time. That is an average over the same hours of the days before: a note from 8:00 to
+20:00 is set against 8:00 to 20:00 on each of the 28 days before it, and one that runs for a day and
+a half against the 14 stretches of that length that fit in them, each starting at the same local
+time. A stretch counts when it starts at or after the site's first page view since the project was
+created, as for the usual day: before that pug wasn't tracking the site, or an import brought its old
+page views without the steps that followed them. With none that counts, there is no usual number. Pug
+counts it again only when the note covers more time than at its last write, or has none.
+
+Two simpler numbers would mislead. A share would: people who follow a link from a post take fewer
+next steps each than people who already know the site, so a share makes most posts look like a
+disappointment, however many next steps they brought. A total over the 28 days, divided by time,
+would come out too low: somebody who comes back each day counts once in it, and a surge mostly runs
+in a site's busy hours.
+
+Notes that older passes wrote have no such number. The end of each pass, `older_traffic_source` in its
+log, gives it to ten of them, with the text that goes with it, and changes nothing else in them. It
+leaves out dismissed notes and notes that count goals, and a note from before the site had such hours
+stays without.
 
 The steps are never cut at the end of the day judged, since a visitor who came minutes before
 midnight may take theirs after it. A pass counts them again while it judges one of the note's days,
@@ -219,27 +238,48 @@ but a cookieless visitor gets a new id at midnight UTC, and a step after that is
 visit.
 
 The details (`TrafficSourceOutcome`) hold the counts, and the text adds, right after its first
-sentence, since an app lists a note by its first characters: "11 of them (5%) took a next step
-within a day, well under the usual 15%." It says "well under" or "well over" only when the two
-shares' 95% Wilson intervals don't overlap, so a note of a few dozen visitors claims no difference
-its counts can't show, and one share is at least 1.5 times the other, since thousands of visitors
-show even a slight one. Otherwise it says "against a usual 12%". With fewer than 30 usual visitors
-it gives no usual share, with none of them taking a step it says "usually none do", and when neither
-the note's visitors nor the usual ones took any it adds nothing. A click's text, which can describe
-one visitor, is read only to judge it: neither the details nor the text keep it.
+sentence, since an app lists a note by its first characters: "12 of them (20%) took a next step
+within a day, on top of the usual 5 in that time." A note of several days ends with "over those
+days" instead. The usual number is rounded half up. When it rounds to 0 the text says "usually none
+do in that time", which is so: with an average under a half, nobody did on most of those days.
+Without one the sentence ends after "within a day", and so does "None of them took a next step within
+a day." When no visitor of the project took one in the 28 days before either, the text adds nothing.
+A click's text, which can describe one visitor, is read only to judge it: neither the details nor the
+text keep it.
 
 A pass writes a note minutes after its first visitors came, when most of their steps are still to
 come. A visitor with no step who still has time to take one is pending (`pending_visitor_count`),
-and while the note has any it says "None of them has taken a next step so far; usually 15% do within
-a day." It compares the two shares only when the pending visitors can't change the answer, so a
-surge that already brought far more steps than usual says so at once, and one that brought few waits
-until nearly all its visitors have had their day. A visitor is pending for 22 hours, not 24: the
-last pass that judges a day runs minutes before the next one ends, an hour sooner when clocks go
-forward, and a note it left open would say "so far" for good. A step in the two hours after that
-still counts, so a later pass can change a sentence that already reads as final.
+and while the note has any it says "6 of them (15%) have taken a next step so far, on top of the
+usual 2 in that time." A visitor is pending for 22 hours, not 24: the last pass that judges a day
+runs minutes before the next one ends, an hour sooner when clocks go forward, and a note it left open
+would say "so far" for good. A step in the two hours after that still counts, so a later pass can
+change a sentence that already reads as final.
 
-These are pug's rules for every project, which needs no setup; one that names its own goals could
-replace them later.
+**Goals.** These are pug's rules for a project that has set nothing up. One that picked goals
+([goals.md](goals.md)) gets a count for each of them in place of the next steps, by everything above
+but three things:
+
+- a visitor must reach a goal after their first page view from the domain, never with it: a link that
+  leads straight to a goal's page would otherwise score 100%;
+- each goal has its own usual number and its own pending visitors, and a visitor counts for each one
+  they reach;
+- a goal has no count while pug can't tell whether such visitors reach it. Where people sign in on
+  another site they come back under another id, which pug can tie to a profile but not to a cookieless
+  visit, so "none of them" would be wrong however many did. Pug counts a goal once one of the note's
+  visitors reached it, or once a visitor of the kind most of them are, cookieless or not, did in the
+  28 days before.
+
+The details (`GoalOutcome`) keep each goal's id, etag and name beside its counts. A goal that pug
+can't count is there without them, and the text says nothing of it. While a pass still judges one of
+the note's days, it counts again, usual numbers included, when the note covers more time, or when a
+goal was added, changed or removed. Which kind most of the visitors are is settled then too: the few
+whose events arrive later, for a time the note covers already, don't turn a clear majority. A note
+whose days are over keeps the goals it was counted by.
+
+Each goal gets a sentence, in the order they were added, where the next steps' would be: "Contact: 24
+of them (10%) within a day, on top of the usual 6 in that time. Pricing: 9 of them (4%), on top of
+the usual 3." Only the first says how long a visitor had, and only the first with a usual number says
+over what time that is.
 
 **Cost.** Every ClickHouse read is under a 2 GiB `max_memory_usage`, and all but the last ones are
 of the 30-minute rollup. For each of the two days:
@@ -254,18 +294,21 @@ of the 30-minute rollup. For each of the two days:
   half hours and the span's visitors, and two reads of events, one for the landing page and one for
   the campaign, over the one project's page views that day;
 - for each of those whose note doesn't run on into the day after, or that the day changed, one read
-  of events for the next steps of the domain's visitors over the note's span, and for a new note
-  another, for those of the project's visitors over the 28 days before it. Such a read joins each
-  visitor's first page view with the next step after it, and both sides with the project's profiles
-  and aliases, which it holds in memory: a project with millions of profiles can run past the limit.
+  of events for the next steps of the domain's visitors over the note's span, or for all of the
+  project's goals at once, which takes a Postgres read of them first. When the note covers more time
+  than at its last write, as a new one does, or has no usual number for one of them, also one read for
+  the project's first page view, and one of events for the next steps or goals of its visitors over the
+  28 days before the note and over each stretch in them. Such a read of events joins each visitor's
+  first page view with the next step after it, and both sides with the project's profiles and aliases,
+  which it holds in memory: a project with millions of profiles can run past the limit.
 
 Past the pass's 3 minutes, this source stops with one error, rather than fail on every read it has
 left. The notes it wrote stay. It writes a day's new notes before it extends the live ones, which
 would otherwise keep passes that are cut short from ever getting to a new one.
 
-A read of next steps that fails costs a note only its sentence, until a later pass can read them: the
-note keeps the usual counts of its start. The pass reports the error, and leaves a note with nothing
-else new as it is.
+A read of next steps or goals that fails costs a note only its sentences and its counts of them, until
+a later pass can read them. The pass reports the error. It leaves a note as it is when it has nothing
+else new, or has counts of the same time, which it would lose.
 
 ## Traffic gaps
 
@@ -318,10 +361,11 @@ blocks 2 to 29 are the history. Only the note's text uses the project's zone, fo
    at most a fifth of its usual day, and of the same block a week before. That is looser than step 3's
    tenth, because a loss that starts or ends within a block leaves some of its visitors. A project
    that step 4 rules out still counts: it had visitors all last week, and lost them when the others
-   did. Live notes are still extended.
+   did. Live notes are still extended. The weekly email asks the same of each day of a week before
+   it goes out ([alerts.md](alerts.md#a-week-in-which-pug-lost-events)).
 
 **When notes are held back,** the source fails, and with it the job, on every pass that had one to
-write. The error starts with "held back" and says how many projects fell. Nothing in the pass is
+write. The error says "held back" and how many projects fell. Nothing in the pass is
 broken: it asks someone to look for what pug lost. The failures end once the projects' visitors
 return, and otherwise after about four days, when the quiet days have brought their usual days
 under 20. The last one or two to get there can still get a note, since fewer than three are left to
@@ -368,9 +412,29 @@ the usual day. Below 1 it says "under 1 a day", and "no visitors" when the span 
 
 Its details (`TrafficGapDetails`) hold the usual day, the visitors in each of the note's first two 24
 hours, the visitors in each of blocks 13 to 0 that counts, when the last half hour with a visitor
-starts, and the visitors over the note's span, each counted once. Extending the note changes only
-that last count: the rest stays as counted when pug first wrote it, which the email about the gap
-relies on. A note from before pug kept the days has neither them nor the last visitor.
+starts, the visitors over the note's span, each counted once, and the average above. Extending the
+note changes only those last two: the rest stays as counted when pug first wrote it, which the email
+about the gap relies on. A note from before pug kept the days has neither them nor the last visitor,
+and one from before pug kept the average doesn't have it.
+
+**The version before it.** A new version of the website or app that leaves pug out is a likely cause
+of a gap. So a new note names the last one that went out before visitors fell, while
+`PUG_RELEASE_NOTES_ENABLED` is on: "Tracking may have stopped. A new version of app.example.com went
+out on Mar 4 around 14:20." It is any of the versions that `pug cron releases` stores
+([releases.md](releases.md)), those that get no note of their own included.
+
+- **When visitors fell:** at the end of the last half hour with a visitor, if block 0 has none.
+  Otherwise two hours into the note: its first day holds at most a tenth of a usual one, which is
+  about what two hours bring.
+- **Which version:** the last whose predecessor pug last saw before then, so that it can have gone out
+  before. Pug may see it only at its next read, so up to half an hour after the fall counts. It counts
+  for 24 hours.
+- **What it says:** the version's own time, not how long before the fall it was. The last visitor is
+  known to half an hour only, and the time helps to find the deploy.
+
+`last_release` in the details keeps it, and extending the note doesn't change it. The version is an
+extra: when pug can't read the versions, it writes the note without one, so that neither the note nor
+the email about it waits.
 
 **Late events.** An app that sends a day's events late lowers block 0 for a while. The two-day rule
 keeps that from starting a note. A live note can still run on over a recovery whose events come late,
@@ -605,6 +669,100 @@ a site with very many of them slows its zone's read and doesn't fail it.
 Past the pass's 3 minutes, this source stops with one error too, and the notes it wrote stay. It
 writes each day's new notes first too.
 
+## New content
+
+A content launch note (`ORIGIN_CONTENT_LAUNCH`) does for apps what a page launch note does for
+sites. It marks something new, such as a film or a product, that many of an app's visitors opened on
+a day of its first week: "New content "Harbour Lights" drew 1,240 visitors on May 14, 31% of the
+app's that day. Played something: 1,100 of them (89%) within a day. 3 other new ones drew 15
+visitors or more." Its emoji is a sign that says NEW (U+1F195), in the Traffic category.
+
+**Content** is what an app's events name with an id of their own: `content_id`, `product_id`,
+`video_id`, `audio_id` or `item_id`, or the same spelled `contentId`, as pug's SDKs send the fields of
+their typed events. Nobody sets anything up. Only an app's events count, those whose `$platform` is
+android, fuchsia, ios, linux, macos or windows: a new product in a web shop has a page, which gets a
+page launch note.
+
+Any kind of event with the id opens the content, but for the kinds that only show it or tell of it:
+`notification_received`, `notification_dismissed`, `product_list_viewed`, `recommendation_viewed`,
+and any whose name has the word impression, shown, displayed, seen or visible. An app that sends the
+id with every tile of a list, under a name like `card_view`, gets notes about what it showed. It
+should leave the id out there.
+
+An app can send one film as `content_id` and as `videoId`. A day goes by the one property that most
+of its visitors sent, and content is known by its id alone, so it gets one note even when that is
+another property the next day. The price is that a film 10452 and a product 10452 can't both get one.
+
+**The rule**, for each zone in use, over the zone's projects whose events had such a property since
+yesterday began, on yesterday and then on today:
+
+1. **Busy:** content that 15 or more visitors opened on the day, and at least a quarter of the app's
+   usual day: the upper median of its visitors on each of the 14 days before. An app with a large
+   catalog can have dozens of new titles a day that draw 15.
+2. **Whole:** an id that a note can't hold as the app sent it is a skip: one of more than 100
+   characters, or with `://`, a control character or bytes that aren't UTF-8 in it. One of more than
+   400 bytes isn't read at all.
+3. **Once:** content gets one note, ever, found by its key: `content:` and a digest of its id. Busy
+   content with a note, dismissed or not, extends it while its first opening is in the window: the
+   day judged and the 6 days before it.
+4. **New:** the rest is new when nobody opened it in the 90 days before the window, by the events that
+   had arrived when the window began. The app must have sent ids in the property already on the same
+   weekday three weeks before the day judged, or all its content would look new in the first weeks
+   after it began to. 5 or more visitors must have opened content with one that day, and at least one
+   in a hundred of a usual day's, by the events that arrived within a day of its end. So a few people
+   who tried a version with ids for weeks before it came out don't count as the app.
+5. **One a day:** the note goes to the new content that has the most visitors when a pass first finds
+   any. A project gets one new note a day, and a dismissed one counts. The write checks that again
+   under a lock, since a pass that lost the job's lock can run on beside the next one.
+
+**The note** spans the half hours from the content's first opening that day to 30 minutes after the
+last, or now if that is earlier. Each later day of the window that is busy grows it to cover that day,
+and becomes its busiest when it drew more. Its details (`ContentLaunchDetails`) hold the property and
+the id, when it was first opened, and the busiest day's visitors beside all of the app's and a usual
+day's. They hold a name too: the one that most of that day's visitors sent in the property that goes
+with the id's, such as `content_name` or `contentName`, if 15 or more sent that one. Without a name
+the text gives the id, unless only a machine reads it: a UUID, or one with 12 or more letters and
+digits in a row, both among them. Then it only says of what kind it is, as in "New content" or "A new
+product", and the details show the id.
+
+**Goals.** A project's goals ([goals.md](goals.md)) are counted for the busiest day's visitors, each
+over the 24 hours from the first time they opened the content that day. Opening it can reach a goal
+itself, since a notification can start a film at once. A day's last visitors have time until after the
+next day's last pass, so passes go on judging the day until ten minutes after their time is up. There
+is no usual number to set beside a count. A goal that none of them reached has no count and no
+sentence, since pug can't tell whether it would have seen them reach it. While some still have time,
+the text says "so far". A project without goals gets no sentence: pug's guess at a next step is made
+for sites.
+
+**The others.** Once the busiest day is over, one pass counts the others, with an id in the same
+property, that were new too and drew 15 or more visitors that day, whether or not a note could hold
+their ids. The note keeps that count.
+
+**When a read fails**, the pass reports the error. A note is written without its goals or the count of
+others when only their reads fail, and a later pass of the day adds them. One that has goals stays as
+it is rather than lose them, on a busier day too: that day's numbers wait until its goals can be read.
+New content whose first opening isn't found, as when that read comes to a replica that is minutes
+behind, is a skip.
+
+**Cost.** For each zone, one read of `property_keys_event_monthly`, which tells the projects with such
+a property without reading an event, and one of the rollup for their apps' visitors on each of 17
+days. Then, for each project and each day judged with enough visitors in its app, one read of that
+day's events with their custom properties, on every pass. Content without a note takes one of the day
+three weeks before, which stops once it has found enough visitors with an id. So an app that began to
+send ids lately costs a day's read there and nothing more, on every pass. Any other app takes one of
+the 90 days before the window, which stops once it has found every id: soon for regular content, and
+in full for new content, whose note then ends it. A note takes one read of events on each pass for its
+busiest day's goals, joined with the project's profiles as a traffic source's is, and one read of the
+90 days for the others, once. With the switch off nothing is read but in the ten minutes after a day's
+end, and the others never are.
+
+Measured with four threads, a day's read took about half a second for a million events. The 90 days in
+full are the dearest read, at 0.1 to 0.25 seconds for each million: 10 to 25 seconds for an app with a
+million events a day. A day with something new takes it twice, for the note and, once the day is over,
+for the others.
+
+Past the pass's 3 minutes, this source stops with one error too, and the notes it wrote stay.
+
 ## Wrong clocks
 
 One phone with a wrong clock can date a page view years back, and would make a page old, or a
@@ -614,6 +772,11 @@ visitors' are taken for an import's, whose pages and visits are real. A clock th
 after the project's creation still hides a launch or a first visit: nothing tells that view from a
 real one. One that dates a page's view within the 28 days of the screen hides its launch too, even
 in a project created since.
+
+New content goes by when an event arrived as well, since far more people open an app's content than a
+site's new page, and some of their phones are days off. An event makes content old only if it had
+arrived before the window began. Its first opening is the first that arrived within an hour of its own
+date, or the earliest when none did, as in an app used offline.
 
 ## Cookieless shifts
 
@@ -657,8 +820,13 @@ in late, and a dismissed one counts as noted. When a note can't be written, the 
 wait for the next pass too: a pass looks only after the project's last note, so a later shift's note
 would hide the one that failed.
 
+**The version before it.** A new version can change the consent banner, so the note names the last one
+that went out by the end of its day, as a traffic gap's does: "A new version of app.example.com went
+out on Mar 9 around 14:20." It looks back to the start of the day before, since one that went out
+late on that day first shows in the note's. It doesn't wait for a version that can't be read either.
+
 Its details (`CookielessShiftDetails`) hold the visitors of the two days and of the days before
-them, the cookieless ones among each, and how many days before were counted.
+them, the cookieless ones among each, how many days before were counted, and that version.
 
 **What it doesn't say.** Pug sees the share move, not why, so the text says what may have changed.
 The other sources count cookieless visitors, so a change in how visitors are counted can look like
@@ -674,6 +842,55 @@ stops after the first.
 
 Past the pass's 3 minutes, this source stops with one error too, and the notes it wrote stay.
 
+## New versions
+
+A new version note (`ORIGIN_RELEASE`) marks when a new version of a project's website or app went out,
+so that whoever sees a number move also sees what was shipped just before. `pug cron releases` notices
+the versions ([releases.md](releases.md)), and this source decides which of them get a note. Its emoji
+is a package (U+1F4E6), in the Release category.
+
+| | Website | App |
+|---|---|---|
+| A note is about | the new versions of one day | one version, on each platform it reaches within 28 days of its first |
+| Group key | `website:<hostname>:<date>` | `app:<version>` |
+| Starts | when pug last saw the version before the day's first | when pug last saw the version not yet out on its first platform |
+| Ends | when pug first saw the day's last | when pug first saw it out there |
+| Text | "New version of app.example.com, seen at 14:20." or "7 new versions of app.example.com, 08:57 to 18:40." | "Version 2.4.0 on Android. 214 of 1,840 people had it in its first day." or "Version 2.4.0 on Android from Jul 3 and iOS from Jul 5." |
+
+Days are the project's, from midnight to midnight: a version is seen at one instant, so they need no
+whole rollup buckets.
+
+**The rule**, for each project:
+
+1. **Read:** the new versions of the last 87 days.
+2. **Versions for testers:** an app's version with one of the words alpha, beta, rc, preview, dev,
+   canary and nightly in it, such as 2.4.0-beta.3, gets no note, and doesn't count in step 4.
+3. **Fresh:** a note is judged when a version joined it today or yesterday.
+4. **Not too often:** a note is left out when its website, or the app, had new versions on more than
+   4 of the 28 days before the note's first. Where they go out that often, one more is no news. An
+   app's version counts once, on the day of its first platform.
+
+The candidates are the fresh notes, and those that step 4 leaves out are its skips.
+
+A version without a note isn't lost: `explain_change` names it when it went out near the change
+([findings.md](findings.md#new-versions-near-it)).
+
+**A note grows** as versions join it, and an app's follows its counts, which the releases pass brings
+up to date for a day. It is written again only when something in it changed, and a dismissed one stays
+dismissed. When a version reaches another platform after the switch went on, its note still starts at
+the first. An app's version can have two live notes under its key, so the pass takes the one that ends
+when the note's first platform got it, and not the latest. A website's day has one.
+
+A note never shrinks. Once a project changes its zone, its days hold other versions, and a day that
+now holds fewer than its note keeps the note as it was. So a version can then be in two notes.
+
+**What it doesn't say:** what is new in a version, and whether it moved anything.
+
+**Cost.** One Postgres read of every project's new versions, and one of the live note for each fresh
+note. It reads no visitors, but waits for the rollup as the whole pass does.
+
+Past the pass's 3 minutes, this source stops with one error too, and the notes it wrote stay.
+
 ## Switches
 
 Each source has its own switch, off by default:
@@ -684,15 +901,26 @@ Each source has its own switch, off by default:
 | Traffic gaps | `PUG_TRAFFIC_GAP_NOTES_ENABLED` |
 | Milestones | `PUG_MILESTONE_NOTES_ENABLED` |
 | Page launches | `PUG_PAGE_LAUNCH_NOTES_ENABLED` |
+| New content | `PUG_CONTENT_LAUNCH_NOTES_ENABLED` |
 | Cookieless shifts | `PUG_COOKIELESS_SHIFT_NOTES_ENABLED` |
+| New versions | `PUG_RELEASE_NOTES_ENABLED` |
 
 Off, a source reads and judges as it would on, and logs each note it would write or extend, so its
 notes can be checked against the logs before it goes on. Nothing is stored, so each pass that would
-write a note logs it again: a traffic source's, a first AI visit's and a page launch's on the next
-day too, a best day's until about an hour into it, and a cookieless shift's for a week.
+write a note logs it again: a traffic source's, a first AI visit's, a page launch's and a new
+version's on the next day too, a best day's until about an hour into it, and a cookieless shift's for
+a week.
+
+New content is the exception. Without a note that ends it, every pass would read the same 90 days
+again. So with its switch off only a day that has just ended is judged, in the first ten minutes after
+its end, which takes two passes. They log the new content that drew the most visitors that day, while
+a note goes to whichever passed the bar first. Content that leads on three days is logged after each
+of them, where its note would have grown. For the rest of the day the source reads nothing, and its
+line in the log counts nothing.
 
 Best days leave out only the bursts that have a note, so milestones should go on once
-`PUG_BURST_NOTES_ENABLED` is.
+`PUG_BURST_NOTES_ENABLED` is. New versions are only there with `PUG_RELEASE_READER_ENABLED` on for
+`pug cron releases`.
 
 ## Cost
 

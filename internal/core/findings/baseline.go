@@ -3,13 +3,18 @@
 package findings
 
 import (
+	"context"
 	"math"
 	"slices"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
+	"github.com/pug-sh/pug/internal/core/annotations"
 	"github.com/pug-sh/pug/internal/core/insights"
 	annotationsv1 "github.com/pug-sh/pug/internal/gen/proto/dashboard/annotations/v1"
 	findingsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/findings/v1"
+	"github.com/pug-sh/pug/internal/tzx"
 )
 
 // week is one window to compare with, and why it doesn't count, if it doesn't.
@@ -33,7 +38,7 @@ func baselineWeeks(sel insights.TimeWindow, count int, loc *time.Location) []wee
 	}
 	weeks := make([]week, count)
 	for i := range weeks {
-		w := insights.TimeWindow{From: from.AddDate(0, 0, -step*(i+1)), To: to.AddDate(0, 0, -step*(i+1))}
+		w := insights.TimeWindow{From: daysBefore(from, step*(i+1)), To: to.AddDate(0, 0, -step*(i+1))}
 		if w.To.Hour() != to.Hour() || w.To.Minute() != to.Minute() || !w.From.Before(w.To) {
 			// The clocks skipped an end of the window that week, so keep its length instead.
 			w.To = w.From.Add(to.Sub(from))
@@ -50,6 +55,39 @@ func baselineWeeks(sel insights.TimeWindow, count int, loc *time.Location) []wee
 		weeks[i].window = w
 	}
 	return weeks
+}
+
+// daysBefore returns from's local time so many days earlier. For a midnight that is when the earlier
+// day starts, which Go can miss by an hour or two if the clocks skipped its midnight or showed it twice.
+func daysBefore(from time.Time, days int) time.Time {
+	y, m, d := from.Date()
+	if from.Hour() == 0 && from.Equal(tzx.DayStart(from.Location(), y, m, d)) {
+		return tzx.DayStart(from.Location(), y, m, d-days)
+	}
+	return from.AddDate(0, 0, -days)
+}
+
+// history reads what leaveOut goes by: when kind's days start to be whole, or every event's when it
+// is empty, and the notes from the oldest week to window's end. Every week starts at least 7 days
+// before window, so the notes nearbyBefore it are among them.
+func (s *Service) history(ctx context.Context, projectID, kind string, window insights.TimeWindow, weeks []week) (time.Time, []*annotationsv1.Annotation, error) {
+	oldest := weeks[len(weeks)-1].window.From
+	var days []insights.DayCount
+	var notes []*annotationsv1.Annotation
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() (err error) {
+		lookback := insights.TimeWindow{From: oldest.AddDate(0, 0, -firstDayLookback), To: window.From}
+		days, err = s.counts.DailyCounts(egCtx, projectID, kind, lookback)
+		return err
+	})
+	eg.Go(func() (err error) {
+		notes, err = annotations.ListAll(egCtx, s.notes, projectID, oldest, window.To)
+		return err
+	})
+	if err := eg.Wait(); err != nil {
+		return time.Time{}, nil, err
+	}
+	return dataFrom(days, window.From), notes, nil
 }
 
 // dataFrom returns when an event's days start to be whole, judged on the days before from: the
@@ -86,7 +124,8 @@ func dataFrom(days []insights.DayCount, from time.Time) time.Time {
 // leaveOut marks the weeks that start before dataFrom, then those with a note that marks them
 // (markingNote). If all four are left, it also marks the one, if any, that is under half or over
 // double what the four weeks' trend puts there. Judged against the trend, and not the other weeks,
-// so that an event that grows or fades steadily loses none. counts are the weeks' counts, in order.
+// so that an event that grows or fades steadily loses none. counts are the weeks' counts, in order,
+// or empty for a figure that isn't a count, of which no week is called odd.
 func leaveOut(weeks []week, counts []int64, dataFrom time.Time, notes []*annotationsv1.Annotation) {
 	left := 0
 	for i := range weeks {
@@ -100,7 +139,7 @@ func leaveOut(weeks []week, counts []int64, dataFrom time.Time, notes []*annotat
 			left++
 		}
 	}
-	if left != 4 {
+	if left != 4 || len(counts) == 0 {
 		return
 	}
 	// A straight line through the logs of the counts: its slope is the median of the six between
@@ -142,11 +181,11 @@ const roundingSlack = 1e-12
 // be called odd: below it, chance alone halves and doubles a count.
 const minOddWeekCount = 100
 
-// usual reports whether count is within the range of kept, the counts of the weeks that count,
-// widened at each end by a factor of 1.2 or twice the square root, whichever is more. The range
-// alone would call two ordinary windows in five unusual, and chance moves a small count by about
-// its square root.
-func usual(count int64, kept []int64) bool {
+// Usual reports whether count is within the range of kept, the counts of the one or more weeks that
+// count, widened at each end by a factor of 1.2 or twice the square root, whichever is more. The
+// range alone would call two ordinary windows in five unusual, and chance moves a small count by
+// about its square root.
+func Usual(count int64, kept []int64) bool {
 	lo, hi := float64(slices.Min(kept)), float64(slices.Max(kept))
 	n := float64(count)
 	return n >= lo-max(lo/6, 2*math.Sqrt(lo+1)) && n <= hi+max(hi/5, 2*math.Sqrt(hi+1))
