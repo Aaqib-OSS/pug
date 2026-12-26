@@ -89,6 +89,13 @@ var permissionRegistry = map[string]authzspec.Spec{
 	"/dashboard.alerts.v1.AlertsService/GetSubscription":    authzspec.SelfRead("the caller's own choice, on a project they can read"),
 	"/dashboard.alerts.v1.AlertsService/UpdateSubscription": authzspec.SelfWrite("changes only whether the caller is emailed, so viewers may too"),
 
+	// --- dashboard.ideas.v1.IdeasService ---
+	"/dashboard.ideas.v1.IdeasService/List":   authzspec.ProjGated(authz.ResourceIdea, authz.ActionRead),
+	"/dashboard.ideas.v1.IdeasService/Create": authzspec.ProjGated(authz.ResourceIdea, authz.ActionCreate),
+	"/dashboard.ideas.v1.IdeasService/Update": authzspec.ProjGated(authz.ResourceIdea, authz.ActionUpdate),
+	"/dashboard.ideas.v1.IdeasService/Delete": authzspec.ProjGated(authz.ResourceIdea, authz.ActionDelete),
+	"/dashboard.ideas.v1.IdeasService/Test":   authzspec.ProjGated(authz.ResourceIdea, authz.ActionUpdate, "it stores what it finds, and reads up to a year"),
+
 	// --- dashboard.trackinghealth.v1.TrackingHealthService ---
 	"/dashboard.trackinghealth.v1.TrackingHealthService/GetTrackingHealth": authzspec.ProjGated(authz.ResourceTrackingHealth, authz.ActionRead),
 
@@ -138,6 +145,10 @@ var permissionRegistry = map[string]authzspec.Spec{
 	"/shared.annotations.v1.AnnotationsService/Create": authzspec.PersonProjGated(authz.ResourceAnnotation, authz.ActionCreate, "a note shows who wrote it, and a private key is nobody"),
 	"/shared.annotations.v1.AnnotationsService/Update": authzspec.PersonProjGated(authz.ResourceAnnotation, authz.ActionUpdate, "a note shows who wrote it, and a private key is nobody"),
 	"/shared.annotations.v1.AnnotationsService/Delete": authzspec.PersonProjGated(authz.ResourceAnnotation, authz.ActionDelete, "a note shows who wrote it, and a private key is nobody"),
+
+	// --- shared.alerts.v1.AlertsService ---
+	"/shared.alerts.v1.AlertsService/ListSubscriptions":  authzspec.SelfRead("the caller's own choices, on a project they can read; the handler refuses a private key, which is nobody"),
+	"/shared.alerts.v1.AlertsService/UpdateSubscription": authzspec.SelfWrite("changes only whether the caller is emailed, so viewers may too; the handler refuses a private key, which is nobody"),
 
 	// --- shared.goals.v1.GoalsService ---
 	"/shared.goals.v1.GoalsService/List":    authzspec.ProjGated(authz.ResourceGoal, authz.ActionRead),

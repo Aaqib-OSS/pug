@@ -364,6 +364,23 @@ type Goal struct {
 	UpdateTime  pgtype.Timestamptz
 }
 
+type Idea struct {
+	ID          string
+	ProjectID   string
+	DisplayName string
+	Event       []byte
+	Outcome     []byte
+	EventKey    []byte
+	OutcomeKey  []byte
+	TriedCount  int32
+	Test        []byte
+	TestTime    pgtype.Timestamptz
+	CreatedBy   pgtype.Text
+	CreateTime  pgtype.Timestamptz
+	DeleteTime  pgtype.Timestamptz
+	AttemptTime pgtype.Timestamptz
+}
+
 type McpGrant struct {
 	ClientID      string
 	ClientName    string
@@ -511,6 +528,7 @@ type Release struct {
 	LastSeenTime         pgtype.Timestamptz
 	VisitorCount         pgtype.Int8
 	PlatformVisitorCount pgtype.Int8
+	AdoptedTime          pgtype.Timestamptz
 }
 
 type ReleaseSite struct {

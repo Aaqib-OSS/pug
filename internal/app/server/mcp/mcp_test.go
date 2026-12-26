@@ -114,6 +114,7 @@ var curatedToolNames = []string{
 	"get_profile_stats",
 	"list_annotations",
 	"list_dashboards",
+	"list_email_subscriptions",
 	"list_goals",
 	"list_projects",
 	"preview_goal",
@@ -121,6 +122,7 @@ var curatedToolNames = []string{
 	"suggest_goals",
 	"summarize_week",
 	"update_annotation",
+	"update_email_subscription",
 	"update_goal",
 	"upsert_dashboard",
 }
@@ -128,7 +130,8 @@ var curatedToolNames = []string{
 // writingTools are the tools that change data, pinned as a literal for the same
 // reason. Every other tool must be read-only.
 var writingTools = []string{
-	"create_annotation", "create_goal", "delete_annotation", "delete_goal", "update_annotation", "update_goal", "upsert_dashboard",
+	"create_annotation", "create_goal", "delete_annotation", "delete_goal", "update_annotation", "update_email_subscription", "update_goal",
+	"upsert_dashboard",
 }
 
 // maxGuidance is where clients cut a tool's description, and the server's instructions, without saying so.
@@ -1252,7 +1255,8 @@ func TestE2E_SummarizeWeekAgreesWithExplainChange(t *testing.T) {
 	}
 }
 
-// An assistant reads what the app's page shows: here, sign-ups that stopped while people kept visiting.
+// An assistant reads what the app's page shows: here, sign-ups that stopped while people kept visiting, and that came
+// under another name than pug's.
 func TestE2E_CheckTrackingHealth(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -1291,6 +1295,11 @@ func TestE2E_CheckTrackingHealth(t *testing.T) {
 		LastEventTime string `json:"last_event_time"`
 		AutoCaptured  bool   `json:"auto_captured"`
 	}
+	type nonstandard struct {
+		EventKind          string `json:"event_kind"`
+		WellKnownEventKind string `json:"well_known_event_kind"`
+		LastEventTime      string `json:"last_event_time"`
+	}
 	var got struct {
 		Checks []struct {
 			Kind    string
@@ -1299,6 +1308,9 @@ func TestE2E_CheckTrackingHealth(t *testing.T) {
 				StoppedEvents struct {
 					Events []stopped
 				} `json:"stopped_events"`
+				NonstandardNames struct {
+					Events []nonstandard
+				} `json:"nonstandard_names"`
 			}
 		}
 	}
@@ -1309,12 +1321,17 @@ func TestE2E_CheckTrackingHealth(t *testing.T) {
 	for _, c := range got.Checks {
 		said = append(said, strings.TrimPrefix(c.Kind, "TRACKING_CHECK_KIND_")+" "+strings.TrimPrefix(c.State, "TRACKING_CHECK_STATE_"))
 	}
-	if want := []string{"OLD_BROWSER_SDK OK", "EMAIL_ADDRESSES OK", "CLOCKS_AHEAD OK", "BEFORE_PROJECT OK", "STOPPED_EVENTS INFO"}; !slices.Equal(said, want) {
+	if want := []string{"OLD_BROWSER_SDK OK", "EMAIL_ADDRESSES OK", "CLOCKS_AHEAD OK", "BEFORE_PROJECT OK", "STOPPED_EVENTS INFO", "NONSTANDARD_NAMES INFO"}; !slices.Equal(said, want) {
 		t.Fatalf("checks = %q, want %q", said, want)
 	}
-	want := []stopped{{EventKind: "sign_up", VisitorCount: "56", LastEventTime: noon.AddDate(0, 0, -10).Format(time.RFC3339)}}
+	last := noon.AddDate(0, 0, -10).Format(time.RFC3339)
+	want := []stopped{{EventKind: "sign_up", VisitorCount: "56", LastEventTime: last}}
 	if events := got.Checks[4].Details.StoppedEvents.Events; !slices.Equal(events, want) {
 		t.Errorf("stopped = %+v, want %+v", events, want)
+	}
+	names := []nonstandard{{EventKind: "sign_up", WellKnownEventKind: "signup", LastEventTime: last}}
+	if events := got.Checks[5].Details.NonstandardNames.Events; !slices.Equal(events, names) {
+		t.Errorf("nonstandard names = %+v, want %+v", events, names)
 	}
 }
 

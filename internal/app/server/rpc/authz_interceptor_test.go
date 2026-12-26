@@ -305,9 +305,13 @@ func TestResolveOrgID(t *testing.T) {
 	// A model reads the message, so it names the argument and the tool that fill it.
 	t.Run("orgFromProject without a project tells an MCP token why", func(t *testing.T) {
 		token := &Principal{AuthType: AuthTypeMCPToken, Customer: &dbread.Customer{ID: "cust-1"}, GrantID: "grant-1"}
-		_, err := resolveOrgID(emptyReq(), token, authzspec.OrgFromProject)
-		if apperrCode(err) != connect.CodeUnauthenticated || !strings.Contains(err.Error(), "project_id is required") {
-			t.Fatalf("err = %v, want Unauthenticated asking for project_id", err)
+		_, gated := resolveOrgID(emptyReq(), token, authzspec.OrgFromProject)
+		// An RPC with no role gate finds out in its handler.
+		_, ungated := MustGetPrincipalWithProject(authn.SetInfo(context.Background(), token))
+		for _, err := range []error{gated, ungated} {
+			if apperrCode(err) != connect.CodeUnauthenticated || !strings.Contains(err.Error(), "project_id is required") {
+				t.Errorf("err = %v, want Unauthenticated asking for project_id", err)
+			}
 		}
 	})
 	t.Run("orgFromMessage reads org_id off the message", func(t *testing.T) {
@@ -539,6 +543,12 @@ func TestRoleGatedRPCsAreGated(t *testing.T) {
 		"/shared.profiles.v1.ProfilesService/GetDeletionRequest":      true,
 		"/shared.profiles.v1.ProfilesService/Delete":                  true,
 		"/shared.profiles.v1.ProfilesService/DeleteDataSubject":       true,
+
+		"/dashboard.ideas.v1.IdeasService/List":   true,
+		"/dashboard.ideas.v1.IdeasService/Create": true,
+		"/dashboard.ideas.v1.IdeasService/Update": true,
+		"/dashboard.ideas.v1.IdeasService/Delete": true,
+		"/dashboard.ideas.v1.IdeasService/Test":   true,
 
 		"/dashboard.trackinghealth.v1.TrackingHealthService/GetTrackingHealth": true,
 		"/shared.trackinghealth.v1.TrackingHealthService/GetTrackingHealth":    true,
@@ -795,6 +805,8 @@ func TestSelfWriteRPCs(t *testing.T) {
 		"/dashboard.alerts.v1.AlertsService/GetSubscription":             false,
 		"/dashboard.alerts.v1.AlertsService/UpdateSubscription":          true,
 		"/shared.projects.v1.ProjectsService/List":                       false,
+		"/shared.alerts.v1.AlertsService/ListSubscriptions":              false,
+		"/shared.alerts.v1.AlertsService/UpdateSubscription":             true,
 		"/sdk.profiles.v1.ProfilesSDKService/Identify":                   false,
 		"/sdk.profiles.v1.ProfilesSDKService/BatchIdentify":              false,
 		"/sdk.events.v1.EventsService/BatchCreate":                       false,

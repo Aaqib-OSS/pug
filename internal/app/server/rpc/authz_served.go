@@ -12,6 +12,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/billing/v1/billingv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/customers/v1/customersv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/dashboards/v1/dashboardsv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/dashboard/ideas/v1/ideasv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/mcpgrants/v1/mcpgrantsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/orgs/v1/orgsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/projects/v1/projectsv1connect"
@@ -23,6 +24,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/events/v1/eventsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/profiles/v1/sdkprofilesv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/activity/v1/activityv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/shared/alerts/v1/sharedalertsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/annotations/v1/sharedannotationsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/dashboards/v1/shareddashboardsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/findings/v1/findingsv1connect"
@@ -58,9 +60,11 @@ var servedServices = []struct {
 	{usagev1connect.UsageServiceName, reflect.TypeFor[usagev1connect.UsageServiceHandler]()},
 	{billingv1connect.BillingServiceName, reflect.TypeFor[billingv1connect.BillingServiceHandler]()},
 	{alertsv1connect.AlertsServiceName, reflect.TypeFor[alertsv1connect.AlertsServiceHandler]()},
+	{ideasv1connect.IdeasServiceName, reflect.TypeFor[ideasv1connect.IdeasServiceHandler]()},
 	{trackinghealthv1connect.TrackingHealthServiceName, reflect.TypeFor[trackinghealthv1connect.TrackingHealthServiceHandler]()},
 	{sharedprojectsv1connect.ProjectsServiceName, reflect.TypeFor[sharedprojectsv1connect.ProjectsServiceHandler]()},
 	{sharedannotationsv1connect.AnnotationsServiceName, reflect.TypeFor[sharedannotationsv1connect.AnnotationsServiceHandler]()},
+	{sharedalertsv1connect.AlertsServiceName, reflect.TypeFor[sharedalertsv1connect.AlertsServiceHandler]()},
 	{goalsv1connect.GoalsServiceName, reflect.TypeFor[goalsv1connect.GoalsServiceHandler]()},
 	{sharedtrackinghealthv1connect.TrackingHealthServiceName, reflect.TypeFor[sharedtrackinghealthv1connect.TrackingHealthServiceHandler]()},
 	{shareddashboardsv1connect.DashboardsServiceName, reflect.TypeFor[shareddashboardsv1connect.DashboardsServiceHandler]()},

@@ -39,6 +39,13 @@ only the demo accounts can't. `GetSubscription` lists each kind with whether the
 were kinds. A choice about any kind goes in `choice`, and a server from before that field refuses it.
 Had the kind been a field beside `subscribed`, that server would have changed the traffic gap alert.
 
+Someone's assistant chooses for them through `shared.alerts.v1.AlertsService`, with the tools
+`list_email_subscriptions` and `update_email_subscription`. It hears only of the kinds that the
+deployment sends, so that it doesn't offer another. For someone whose address was never verified, it
+hears that every kind is off, since they get none. It can turn on neither a kind that isn't sent nor one
+for such an address, but it can turn any kind off. A private key is no person, so it can't even read a
+choice.
+
 One query, `ListAlertRecipients`, answers for the setting, for the queue and again before every send.
 
 ## What it says
@@ -67,10 +74,24 @@ email with no chart and no last visitor.
 
 ### A traffic source
 
-The subject says which source is sending visitors. The body gives how many came and since when, how
-many the source usually sends, the page they landed on once 15 of them did in a day, three things to
-do while it lasts, and a link to the project's chart by the hour. That chart ends a day after the
-email, so that it also shows who comes later.
+The subject says which source is sending visitors. The preview, which an inbox shows beside it, says how
+many came in how long, and how many the source usually sends. The body opens with those numbers. Then
+come a chart of the source's visitors beside everyone else's, what the source's visitors did so far,
+three things to do while it lasts, and a link to the project's chart by the hour. That one ends a day
+later than the email's, so that it also shows who comes afterwards.
+
+All of the numbers are from the moment pug counted the note's visitors, which can be some time before
+the email is queued or sent. The email's chart ends at that moment too. Its 12 columns are half an hour
+each, or one, two or four hours when the surge began long before, so that at least two of them show the
+time before it. Only a surge of more than 40 hours can fill them all. The columns are the note's
+([notes-pass.md](notes-pass.md#traffic-sources), "Chart"), since this job doesn't read ClickHouse. The
+email about a note without them has no chart, and goes by the time it was queued.
+
+What the visitors did so far is the page they landed on, once 15 of them did in a day, and how many
+reached each of the project's goals, or took a next step when it has none. A count of 0 is left out,
+since most of the visitors still have time to add to it, and so is a goal that pug can't count. The note
+keeps the landing page's busiest day alone, so once a surge is on its second day, the email says that at
+least so many landed there.
 
 Anyone can send a project events with any referrer and path, so a stranger can choose both names. Each
 is escaped and cut to 120 bytes, and links to pug's chart: a mail app makes its own link of a bare
@@ -116,13 +137,16 @@ One gets an email when all of this holds:
 - **Most of its visitors look like people.** They don't when at least half as many came with a referrer
   in the bursts that pug noted over the same time ([annotations.md](annotations.md)). A burst's note
   doesn't say which referrer. So a real surge gets no email either when a burst of at least half its
-  size comes with one at the same time, which is rare. A burst that is noted only after the email was
-  queued can't stop it, even while the email waits for another try. The weekly email leaves a surge out
-  by the same rule, and a new page too. For a page everyone in the bursts counts, since their notes
-  don't say which pages they saw.
+  size comes with one at the same time, which is rare. Pug can note a burst while the email waits for
+  another try, so before each try the surge is judged again, by what its note and the bursts say then.
+  While the project's bursts can't be read, the email waits. The weekly email leaves a surge out by the
+  same rule, and a new page too. For a page everyone in the bursts counts, since their notes don't say
+  which pages they saw.
 - **People haven't heard of a bigger one that day.** The first surge in 24 hours gets an email. A
   second does only if it has brought more visitors than the first has by now, and a third doesn't. One
-  whose emails all failed or were canceled doesn't count, since nobody heard of it.
+  whose emails all failed or were canceled doesn't count, since nobody heard of it. One whose email may
+  have arrived, because a try left no result ([below](#the-pass)), does count. If it didn't arrive, a
+  smaller surge that day gets no email either.
 
 The 24 hours count back from when the note was written. Counted from now, a surge that was held back
 would go out a day late. When one pass finds two, the bigger goes first. A surge that gets big only
@@ -139,7 +163,7 @@ the app's switch must not promise one every Monday.
 ClickHouse, which the alerts' pass never does, so a slow count can't hold up an alert. Its counts are the
 charts', so it needs the servers' `PUG_ROLLUP_30M_ENABLED` and `PUG_INSIGHTS_MAX_MEMORY_USAGE`.
 
-- **A week is due** from 8:00 AM on Monday until 8:00 AM on Tuesday, by the project's clock, when someone
+- **A week is due** from 8:00 AM on Monday until 2:00 PM on Tuesday, by the project's clock, when someone
   in its org has the weekly email on. By then the late events are in.
 - **It is worked out once**, and stored in `week_summaries`, quiet or not. The row is dated by the week's
   Monday, so a project that changes its zone that day gets no second one.
@@ -147,6 +171,12 @@ charts', so it needs the servers' `PUG_ROLLUP_30M_ENABLED` and `PUG_INSIGHTS_MAX
   pass takes them in another order, so that a few slow ones can't use up every pass before the others get
   a turn. One whose zone doesn't load fails too, where an alert would use UTC: its days would be wrong,
   and would stay so.
+- **A week fails too when an event in it may only have been renamed.** Whether one that stopped goes on
+  under pug's own name takes two reads of its own, which have 3 seconds together
+  ([tracking-health.md](tracking-health.md#the-checks)). For 2 hours the passes put such a week off.
+  From 10:00 AM on it is stored even if they fail, so that a read that never works doesn't cost a
+  project its email. That email can call a rename a stop. Moving the project to another zone in the
+  meantime can't lose the week: two zones are 26 hours apart at most, and a week is due for 30.
 - **A stored week holds copies of notes**, which people may delete later. So it leaves out who wrote them
   and from which app, and a pass empties it 7 days after it was stored.
 
@@ -161,7 +191,7 @@ rebuild of the 30-minute rollup.
 
 The pass then fails and says why, so that the failed job raises an alert, and the next one asks again.
 There is no way to send the email anyway. If the events come back, as when a queue is drained late, the
-week goes out. Otherwise it is given up on Tuesday at 8:00 AM.
+week goes out. Otherwise it is given up on Tuesday at 2:00 PM.
 
 - **A loss of less than about a day isn't seen**, as with the notes: a project fell on a day that kept
   at most a fifth of its usual visitors.
@@ -197,14 +227,21 @@ Of a kind that is off, a pass only logs what it would email, and leaves its wait
 | State | An email in it |
 |---|---|
 | `pending` | hasn't been sent, and is tried at `next_attempt_time` |
-| `sent` | was taken by the provider |
+| `sent` | was taken by the provider, or may have been: a try left no result, and then it wasn't wanted any more or was refused for good |
 | `failed` | was refused for good, or had its five tries |
-| `canceled` | wasn't wanted any more: the note was dismissed, the project deleted, the person unsubscribed or left, or it was too old: 3 hours for a traffic source, a day for the others |
+| `canceled` | wasn't wanted any more: the note was dismissed, most of a surge's visitors look automated by now, the project was deleted, the person unsubscribed or left, or it was too old: 3 hours for a traffic source, a day for the others |
 
 `error` says why for the last two, and why the last try failed for a pending one. The provider's
 words go in with the recipient's address taken out: both tables hold ids, and the address is read when
-the email is sent. When the job dies during a fifth try, or can't store how it went, the next pass
-stores `failed` and an `error` that says so, though the email may have arrived.
+the email is sent.
+
+A try leaves no result when the job dies during it, or can't store how it went. The email may then have
+arrived. While it is pending, it has no `error`, even when a later try fails: that reason is only in
+the job's log. When it ends as `sent`, its `error` says why it wasn't tried again. When the fifth try
+left no result, the next pass stores `failed` and an `error` that says so.
+
+A try that got no answer in time counts as failed, though the provider may have taken the email.
+Otherwise an outage of the provider would hold back the next surge.
 
 The pass exits 0 when another holds the lock, and non-zero when a read or a write failed or a send
 failed that could have worked. A send refused for good is logged and stored, and the pass succeeds.
@@ -221,10 +258,10 @@ idempotency key, the row's id. SES and Cloudflare don't, so five copies is the m
 can get.
 
 **Every try sends the same email.** Resend refuses a key it has seen with other content, for good.
-So an alert is made of the copy in its row, not of the note, and dates its chart link by the row's
-`create_time` instead of the clock. A weekly email is made of the stored week, in the zone that its
-days were counted in. Some changes between two tries still show: a renamed project, another reporting
-zone in an alert, another sender or base URL, or a release that rewords it.
+So an alert is made of the copy in its row, not of the note, and dates its chart link by that copy or
+by the row's `create_time` instead of the clock. A weekly email is made of the stored week, in the zone
+that its days were counted in. Some changes between two tries still show: a renamed project, another
+reporting zone in an alert, another sender or base URL, or a release that rewords it.
 Resend may then refuse the rest. Another provider doesn't know the key at all, so its try can be a
 second copy.
 

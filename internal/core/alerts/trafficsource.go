@@ -159,6 +159,21 @@ func (s *Service) queueSurges(ctx context.Context, notes []dbread.ListAlertNotes
 	return errors.Join(errs...)
 }
 
+// nowAutomated reports whether most visitors of an email's surge look automated by now. Pug can note a burst while the email
+// waits for another try, so this goes by the note as it is, and not by the email's copy.
+func (s *Service) nowAutomated(ctx context.Context, e dbread.GetPendingAlertEmailRow) (bool, error) {
+	d := &annotationsv1.TrafficSourceDetails{}
+	if err := decode(e.SubjectID, e.NoteDetails, d); err != nil {
+		return false, recorded(ctx, err)
+	}
+	bursts, err := s.notes.ProjectBurstVisitors(ctx, e.ProjectID, e.StartTime.Time)
+	if err != nil {
+		return false, recorded(ctx, fmt.Errorf("list the bursts beside the surge: %w", err))
+	}
+	surge := coreannotations.Span{Start: e.StartTime.Time, End: e.EndTime.Time}
+	return coreannotations.MostlyAutomated(d.GetVisitorCount(), surge, bursts), nil
+}
+
 // sourceAlert is what an email about a surge says.
 func sourceAlert(ctx context.Context, e dbread.GetPendingAlertEmailRow, cfg PassConfig) (coreemail.TrafficSourceAlert, error) {
 	d := &annotationsv1.TrafficSourceDetails{}
@@ -167,16 +182,35 @@ func sourceAlert(ctx context.Context, e dbread.GetPendingAlertEmailRow, cfg Pass
 	}
 	loc := zone(ctx, e)
 	since, asOf := e.StartTime.Time, e.CreateTime.Time
+	var chart coreemail.SourceChart
+	if c := d.GetChart(); c != nil {
+		chart = coreemail.SourceChart{
+			ColumnLength: c.GetColumnDuration().AsDuration(),
+			Visitors:     c.GetVisitorCounts(),
+			Others:       c.GetOtherVisitorCounts(),
+		}
+		// The last column ends when pug counted the visitors, and the note can wait
+		// for its email.
+		asOf = c.GetStartTime().AsTime().Add(time.Duration(len(chart.Visitors)) * chart.ColumnLength)
+	}
+	var goals []coreemail.GoalCount
+	for _, g := range d.GetOutcome().GetGoals() {
+		goals = append(goals, coreemail.GoalCount{Name: g.GetDisplayName(), VisitorCount: g.GetVisitorCount()})
+	}
 	return coreemail.TrafficSourceAlert{
-		ProjectName:         e.ProjectName,
-		Domain:              d.GetReferrerDomain(),
-		VisitorCount:        d.GetVisitorCount(),
-		Since:               since.In(loc),
-		AsOf:                asOf.In(loc),
-		UsualDailyVisitors:  d.GetUsualDailyVisitors(),
-		LandingPath:         d.GetLandingPage().GetPath(),
-		LandingVisitorCount: d.GetLandingPage().GetPeakDayVisitorCount(),
-		ChartURL:            cfg.noteURL(e, since.Add(-chartMargin), asOf.Add(chartMargin), insightsv1.Granularity_GRANULARITY_HOUR),
-		UnsubscribeURL:      cfg.unsubscribeURL(e),
+		ProjectName:          e.ProjectName,
+		Domain:               d.GetReferrerDomain(),
+		VisitorCount:         d.GetVisitorCount(),
+		Since:                since.In(loc),
+		AsOf:                 asOf.In(loc),
+		UsualDailyVisitors:   d.GetUsualDailyVisitors(),
+		DayCount:             d.GetDayCount(),
+		LandingPath:          d.GetLandingPage().GetPath(),
+		LandingVisitorCount:  d.GetLandingPage().GetPeakDayVisitorCount(),
+		Goals:                goals,
+		NextStepVisitorCount: d.GetOutcome().GetNextStepVisitorCount(),
+		Chart:                chart,
+		ChartURL:             cfg.noteURL(e, since.Add(-chartMargin), asOf.Add(chartMargin), insightsv1.Granularity_GRANULARITY_HOUR),
+		UnsubscribeURL:       cfg.unsubscribeURL(e),
 	}, nil
 }

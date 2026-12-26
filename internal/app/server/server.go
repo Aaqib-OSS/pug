@@ -13,6 +13,7 @@ import (
 
 	"connectrpc.com/authn"
 	"connectrpc.com/grpcreflect"
+	"github.com/pug-sh/pug/internal/app/cron"
 	"github.com/pug-sh/pug/internal/app/server/mcp"
 	pogrpc "github.com/pug-sh/pug/internal/app/server/rpc"
 	alertsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/alerts"
@@ -22,6 +23,7 @@ import (
 	billingrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/billing"
 	"github.com/pug-sh/pug/internal/app/server/rpc/dashboard/customers"
 	dashboardsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/dashboards"
+	ideasrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/ideas"
 	mcpgrantsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/mcpgrants"
 	orgsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/orgs"
 	"github.com/pug-sh/pug/internal/app/server/rpc/dashboard/projects"
@@ -33,6 +35,7 @@ import (
 	eventsrpc "github.com/pug-sh/pug/internal/app/server/rpc/sdk/events"
 	sdkprofilesrpc "github.com/pug-sh/pug/internal/app/server/rpc/sdk/profiles"
 	activityrpc "github.com/pug-sh/pug/internal/app/server/rpc/shared/activity"
+	sharedalertsrpc "github.com/pug-sh/pug/internal/app/server/rpc/shared/alerts"
 	sharedannotationsrpc "github.com/pug-sh/pug/internal/app/server/rpc/shared/annotations"
 	shareddashboardsrpc "github.com/pug-sh/pug/internal/app/server/rpc/shared/dashboards"
 	findingsrpc "github.com/pug-sh/pug/internal/app/server/rpc/shared/findings"
@@ -55,6 +58,7 @@ import (
 	coredashboards "github.com/pug-sh/pug/internal/core/dashboards"
 	corefindings "github.com/pug-sh/pug/internal/core/findings"
 	coregoals "github.com/pug-sh/pug/internal/core/goals"
+	coreideas "github.com/pug-sh/pug/internal/core/ideas"
 	coreinsights "github.com/pug-sh/pug/internal/core/insights"
 	coreorgs "github.com/pug-sh/pug/internal/core/orgs"
 	coreprofiles "github.com/pug-sh/pug/internal/core/profiles"
@@ -72,6 +76,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/billing/v1/billingv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/customers/v1/customersv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/dashboards/v1/dashboardsv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/dashboard/ideas/v1/ideasv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/mcpgrants/v1/mcpgrantsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/orgs/v1/orgsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/projects/v1/projectsv1connect"
@@ -83,6 +88,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/events/v1/eventsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/profiles/v1/sdkprofilesv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/activity/v1/activityv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/shared/alerts/v1/sharedalertsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/annotations/v1/sharedannotationsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/dashboards/v1/shareddashboardsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/findings/v1/findingsv1connect"
@@ -108,7 +114,8 @@ func Run(ctx context.Context) error {
 	return start(ctx, d)
 }
 
-// newInsightsExecutor is what runs this server's queries for insights, findings and filter pickers.
+// newInsightsExecutor is what runs this server's queries for insights, findings, goals, filter pickers and lists of people
+// by event.
 func newInsightsExecutor(ctx context.Context, d *deps) *coreinsights.Executor {
 	return coreinsights.NewExecutor(d.ch,
 		coreinsights.WithRollup30m(coreinsights.Rollup30mUsable(ctx, d.ch, d.insights)),
@@ -223,6 +230,11 @@ func start(ctx context.Context, d *deps) error {
 	audiencesPath, audiencesHandler := audiencesv1connect.NewAudiencesServiceHandler(
 		audiencesrpc.NewServer(coreaudiences.NewService(d.pgW, d.ch)), handlerOpts)
 	goalsSvc := coregoals.NewService(d.pgW, insightsExecutor)
+	ideasJob := cron.NewState(d.pgRo, d.pgW, cron.JobIdeas)
+	ideasPath, ideasHandler := ideasv1connect.NewIdeasServiceHandler(
+		ideasrpc.NewServer(coreideas.NewService(d.pgW, insightsExecutor, goalsSvc), func(ctx context.Context) (time.Time, error) {
+			return ideasJob.LastRun(ctx, cron.TaskTestIdeas)
+		}), handlerOpts)
 	trackingHealthSvc := coretrackinghealth.NewService(d.ch, releasesSvc)
 	trackingHealthPath, trackingHealthHandler := trackinghealthv1connect.NewTrackingHealthServiceHandler(
 		trackinghealthrpc.NewServer(trackingHealthSvc), handlerOpts)
@@ -232,6 +244,8 @@ func start(ctx context.Context, d *deps) error {
 		sharedprojectsrpc.NewServer(queriesRo, mcpOAuth.Grants), handlerOpts)
 	sharedAnnotationsPath, sharedAnnotationsHandler := sharedannotationsv1connect.NewAnnotationsServiceHandler(
 		sharedannotationsrpc.NewServer(annotationsSvc), handlerOpts)
+	sharedAlertsPath, sharedAlertsHandler := sharedalertsv1connect.NewAlertsServiceHandler(
+		sharedalertsrpc.NewServer(alertsSvc, d.alertEmails), handlerOpts)
 	goalsPath, goalsHandler := goalsv1connect.NewGoalsServiceHandler(
 		goalsrpc.NewServer(goalsSvc), handlerOpts)
 	sharedTrackingHealthPath, sharedTrackingHealthHandler := sharedtrackinghealthv1connect.NewTrackingHealthServiceHandler(
@@ -245,7 +259,7 @@ func start(ctx context.Context, d *deps) error {
 		findingsrpc.NewServer(findingsSvc, weeksSvc), handlerOpts)
 	activityPath, activityHandler := activityv1connect.NewActivityServiceHandler(
 		activityrpc.NewServer(d.ch, insightsSvc, dbread.New(d.pgRo)), handlerOpts)
-	profilesSvc := coreprofiles.NewService(d.pgW, d.ch)
+	profilesSvc := coreprofiles.NewService(d.pgW, d.ch).WithLimitedReader(insightsExecutor)
 	sharedProfilesPath, sharedProfilesHandler := profilesv1connect.NewProfilesServiceHandler(
 		sharedprofilesrpc.NewServer(profilesSvc), handlerOpts)
 
@@ -291,6 +305,7 @@ func start(ctx context.Context, d *deps) error {
 	handle(annotationsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(annotationsHandler)))
 	handle(alertsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(alertsHandler)))
 	handle(audiencesPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(audiencesHandler)))
+	handle(ideasPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(ideasHandler)))
 	handle(trackingHealthPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(trackingHealthHandler)))
 	handle(customersPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(customersHandler)))
 	handle(mcpGrantsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(mcpGrantsHandler)))
@@ -300,6 +315,7 @@ func start(ctx context.Context, d *deps) error {
 	// Shared: Dashboard + private API key (CORS + dual auth)
 	handle(sharedProjectsPath, pogrpc.WithCORS(ctx, d.corsOrigins, sharedMW.Wrap(sharedProjectsHandler)))
 	handle(sharedAnnotationsPath, pogrpc.WithCORS(ctx, d.corsOrigins, sharedMW.Wrap(sharedAnnotationsHandler)))
+	handle(sharedAlertsPath, pogrpc.WithCORS(ctx, d.corsOrigins, sharedMW.Wrap(sharedAlertsHandler)))
 	handle(goalsPath, pogrpc.WithCORS(ctx, d.corsOrigins, sharedMW.Wrap(goalsHandler)))
 	handle(sharedTrackingHealthPath, pogrpc.WithCORS(ctx, d.corsOrigins, sharedMW.Wrap(sharedTrackingHealthHandler)))
 	handle(sharedDashboardsPath, pogrpc.WithCORS(ctx, d.corsOrigins, sharedMW.Wrap(sharedDashboardsHandler)))
