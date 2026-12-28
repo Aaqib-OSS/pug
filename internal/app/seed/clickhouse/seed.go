@@ -53,7 +53,7 @@ func autoAnyMapToVariantMap(ctx context.Context, projectID string, props map[str
 			out[k] = chcol.NewVariantWithType(x, "Int64")
 		case float64:
 			// ClickHouse Float64 carries nan/inf natively, so keep the Float64
-			// slot — coercing to String would flip the column type per-value. No
+			// slot: coercing to String would flip the column type per-value. No
 			// current generator formula produces a non-finite float; warn once
 			// per key so a future one that does surfaces instead of silently
 			// storing nan.
@@ -147,8 +147,16 @@ func backfillFrom(now time.Time) time.Time {
 // crawler requests, which have a backfill of their own. The demo worker uses it
 // to decide whether a one-time backfill is needed before live traffic.
 func EventCount(ctx context.Context, ch driver.Conn, projectID string) (uint64, error) {
+	query, args, err := chq.NewQuery().
+		Select("count()").
+		From("events").
+		Where(chq.Eq("project_id", projectID), chq.Neq("kind", crawler.EventKind)).
+		Build()
+	if err != nil {
+		return 0, err
+	}
 	var n uint64
-	if err := ch.QueryRow(ctx, "SELECT count() FROM events WHERE project_id = ? AND kind != ?", projectID, crawler.EventKind).Scan(&n); err != nil {
+	if err := ch.QueryRow(ctx, query, args...).Scan(&n); err != nil {
 		return 0, err
 	}
 	return n, nil
@@ -158,8 +166,16 @@ func EventCount(ctx context.Context, ch driver.Conn, projectID string) (uint64, 
 // worker uses it to detect the events-present-but-profiles-missing state left by
 // a seed that crashed after the event backfill but before profiles finished.
 func ProfileCount(ctx context.Context, ch driver.Conn, projectID string) (uint64, error) {
+	query, args, err := chq.NewQuery().
+		Select("count()").
+		From("profiles").
+		Where(chq.Eq("project_id", projectID)).
+		Build()
+	if err != nil {
+		return 0, err
+	}
 	var n uint64
-	if err := ch.QueryRow(ctx, "SELECT count() FROM profiles WHERE project_id = ?", projectID).Scan(&n); err != nil {
+	if err := ch.QueryRow(ctx, query, args...).Scan(&n); err != nil {
 		return 0, err
 	}
 	return n, nil
@@ -206,6 +222,17 @@ func InsertLiveEvent(ctx context.Context, ch driver.Conn, projectID string, e Li
 	}
 	defer chdeps.AbortUnsent(ctx, batch)
 
+	if err := batch.Append(liveEventArgs(ctx, projectID, e)...); err != nil {
+		return fmt.Errorf("append event: %w", err)
+	}
+	if err := batch.Send(); err != nil {
+		return fmt.Errorf("send events batch: %w", err)
+	}
+	return nil
+}
+
+// liveEventArgs is e as one EventsInsertStmt row.
+func liveEventArgs(ctx context.Context, projectID string, e LiveEvent) []any {
 	promoted, restAuto := chq.SplitPromotedAutoAnyProperties(e.AutoProperties)
 	args := []any{
 		e.EventID,
@@ -216,17 +243,10 @@ func InsertLiveEvent(ctx context.Context, ch driver.Conn, projectID string, e Li
 		autoAnyMapToVariantMap(ctx, projectID, e.CustomProperties),
 	}
 	args = append(args, promoted.AppendArgs()...)
-	args = append(args, e.OccurTime, e.SessionID)
-	if err := batch.Append(args...); err != nil {
-		return fmt.Errorf("append event: %w", err)
-	}
-	if err := batch.Send(); err != nil {
-		return fmt.Errorf("send events batch: %w", err)
-	}
-	return nil
+	return append(args, e.OccurTime, e.SessionID)
 }
 
-// LiveProfile is the payload for InsertLiveProfile — the direct-write
+// LiveProfile is the payload for InsertLiveProfile: the direct-write
 // counterpart of a backfilled profile row. Named fields make the create/update
 // times and the id/external-id strings harder to mis-order at the call site
 // (they don't prevent a same-typed swap, but they kill positional transposition).
@@ -238,14 +258,14 @@ type LiveProfile struct {
 	UpdateTime time.Time
 }
 
-// InsertLiveProfile writes a single profile straight into ClickHouse — the
+// InsertLiveProfile writes a single profile straight into ClickHouse: the
 // direct-write counterpart of CopyProfilesToClickHouse, without Postgres. The
 // demo worker uses it to create a profile the first time it emits live events
 // for a user, so a profile only ever exists for a user that has events.
 func InsertLiveProfile(ctx context.Context, ch driver.Conn, projectID string, p LiveProfile) error {
-	propsJSON, err := json.Marshal(p.Properties)
+	args, err := profileArgs(projectID, p)
 	if err != nil {
-		return fmt.Errorf("marshal properties: %w", err)
+		return err
 	}
 	batch, err := ch.PrepareBatch(ctx, chq.ProfilesInsertStmt)
 	if err != nil {
@@ -253,13 +273,22 @@ func InsertLiveProfile(ctx context.Context, ch driver.Conn, projectID string, p 
 	}
 	defer chdeps.AbortUnsent(ctx, batch)
 
-	if err := batch.Append(p.ID, projectID, p.ExternalID, string(propsJSON), uint8(0), p.CreateTime, p.UpdateTime); err != nil {
+	if err := batch.Append(args...); err != nil {
 		return fmt.Errorf("append profile: %w", err)
 	}
 	if err := batch.Send(); err != nil {
 		return fmt.Errorf("send profiles batch: %w", err)
 	}
 	return nil
+}
+
+// profileArgs is p as one ProfilesInsertStmt row.
+func profileArgs(projectID string, p LiveProfile) ([]any, error) {
+	properties, err := json.Marshal(p.Properties)
+	if err != nil {
+		return nil, fmt.Errorf("marshal properties: %w", err)
+	}
+	return []any{p.ID, projectID, p.ExternalID, string(properties), uint8(0), p.CreateTime, p.UpdateTime}, nil
 }
 
 func (s *Seeder) insertBatch(ctx context.Context, projectID string, factory *sessionFactory, size int, start, end time.Time, active map[int]struct{}) (int, error) {
@@ -275,9 +304,9 @@ func (s *Seeder) insertBatch(ctx context.Context, projectID string, factory *ses
 	for inserted < size {
 		sess := factory.session(ctx, start, end)
 		if len(sess) == 0 {
-			// Defensive: every journey has ≥1 step and botSession emits ≥2, so a
+			// Defensive: every journey has 1 or more steps and botSession emits 2 or more, so a
 			// session is never empty today. Guard anyway so a future zero-step
-			// journey can't spin this loop forever — the ctx cancellation check
+			// journey can't spin this loop forever: the ctx cancellation check
 			// lives one level up in backfillEvents.
 			break
 		}
@@ -292,7 +321,7 @@ func (s *Seeder) insertBatch(ctx context.Context, projectID string, factory *ses
 			inserted++
 		}
 		// Record the human user behind this session so the caller seeds a profile
-		// for them — but only if at least one of their events was actually
+		// for them, but only if at least one of their events was actually
 		// appended (a session truncated to zero rows at the batch cap must not
 		// count it as active). recordActiveUser ignores bot ids.
 		if inserted > before {

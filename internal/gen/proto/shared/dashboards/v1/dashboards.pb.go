@@ -889,6 +889,7 @@ type Tile struct {
 	xxx_hidden_Markdown    *string                `protobuf:"bytes,5,opt,name=markdown"`
 	xxx_hidden_Chart       Chart                  `protobuf:"varint,6,opt,name=chart,enum=shared.dashboards.v1.Chart"`
 	xxx_hidden_Position    *Position              `protobuf:"bytes,7,opt,name=position"`
+	xxx_hidden_Unreadable  bool                   `protobuf:"varint,8,opt,name=unreadable"`
 	XXX_raceDetectHookData protoimpl.RaceDetectHookData
 	XXX_presence           [1]uint32
 	unknownFields          protoimpl.UnknownFields
@@ -983,19 +984,26 @@ func (x *Tile) GetPosition() *Position {
 	return nil
 }
 
+func (x *Tile) GetUnreadable() bool {
+	if x != nil {
+		return x.xxx_hidden_Unreadable
+	}
+	return false
+}
+
 func (x *Tile) SetId(v string) {
 	x.xxx_hidden_Id = &v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 0, 7)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 0, 8)
 }
 
 func (x *Tile) SetDisplayName(v string) {
 	x.xxx_hidden_DisplayName = &v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 1, 7)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 1, 8)
 }
 
 func (x *Tile) SetDescription(v string) {
 	x.xxx_hidden_Description = &v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 2, 7)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 2, 8)
 }
 
 func (x *Tile) SetSpec(v *v11.InsightQuerySpec) {
@@ -1004,16 +1012,21 @@ func (x *Tile) SetSpec(v *v11.InsightQuerySpec) {
 
 func (x *Tile) SetMarkdown(v string) {
 	x.xxx_hidden_Markdown = &v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 4, 7)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 4, 8)
 }
 
 func (x *Tile) SetChart(v Chart) {
 	x.xxx_hidden_Chart = v
-	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 5, 7)
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 5, 8)
 }
 
 func (x *Tile) SetPosition(v *Position) {
 	x.xxx_hidden_Position = v
+}
+
+func (x *Tile) SetUnreadable(v bool) {
+	x.xxx_hidden_Unreadable = v
+	protoimpl.X.SetPresent(&(x.XXX_presence[0]), 7, 8)
 }
 
 func (x *Tile) HasId() bool {
@@ -1065,6 +1078,13 @@ func (x *Tile) HasPosition() bool {
 	return x.xxx_hidden_Position != nil
 }
 
+func (x *Tile) HasUnreadable() bool {
+	if x == nil {
+		return false
+	}
+	return protoimpl.X.Present(&(x.XXX_presence[0]), 7)
+}
+
 func (x *Tile) ClearId() {
 	protoimpl.X.ClearPresent(&(x.XXX_presence[0]), 0)
 	x.xxx_hidden_Id = nil
@@ -1098,21 +1118,28 @@ func (x *Tile) ClearPosition() {
 	x.xxx_hidden_Position = nil
 }
 
+func (x *Tile) ClearUnreadable() {
+	protoimpl.X.ClearPresent(&(x.XXX_presence[0]), 7)
+	x.xxx_hidden_Unreadable = false
+}
+
 type Tile_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
 	Id          *string
 	DisplayName *string
 	Description *string
-	// The dashboard page can't draw segmentation, session metrics or a usual range
-	// yet. Session stats is refused by type too, so admitting session metrics later
-	// still refuses it: no tile view draws it, and an older server can't decode a
-	// stored one.
+	// The dashboard page can't draw segmentation, session stats, a usual range, or
+	// a trend of session entries or exits.
 	Spec *v11.InsightQuerySpec
 	// An image would load as the dashboard opens, so its URL could carry data out.
 	Markdown *string
 	Chart    *Chart
 	Position *Position
+	// Output only: an upsert ignores it. True for a tile the server can't read, so
+	// it has no spec, markdown or chart. Its name, description and position can
+	// still change, and it can be removed.
+	Unreadable *bool
 }
 
 func (b0 Tile_builder) Build() *Tile {
@@ -1120,27 +1147,31 @@ func (b0 Tile_builder) Build() *Tile {
 	b, x := &b0, m0
 	_, _ = b, x
 	if b.Id != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 0, 7)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 0, 8)
 		x.xxx_hidden_Id = b.Id
 	}
 	if b.DisplayName != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 1, 7)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 1, 8)
 		x.xxx_hidden_DisplayName = b.DisplayName
 	}
 	if b.Description != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 2, 7)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 2, 8)
 		x.xxx_hidden_Description = b.Description
 	}
 	x.xxx_hidden_Spec = b.Spec
 	if b.Markdown != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 4, 7)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 4, 8)
 		x.xxx_hidden_Markdown = b.Markdown
 	}
 	if b.Chart != nil {
-		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 5, 7)
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 5, 8)
 		x.xxx_hidden_Chart = *b.Chart
 	}
 	x.xxx_hidden_Position = b.Position
+	if b.Unreadable != nil {
+		protoimpl.X.SetPresentNonAtomic(&(x.XXX_presence[0]), 7, 8)
+		x.xxx_hidden_Unreadable = *b.Unreadable
+	}
 	return m0
 }
 
@@ -1765,17 +1796,20 @@ const file_shared_dashboards_v1_dashboards_proto_rawDesc = "" +
 	"\vupdate_time\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"updateTime\x12\x10\n" +
 	"\x03url\x18\b \x01(\tR\x03url\x120\n" +
-	"\x05tiles\x18\t \x03(\v2\x1a.shared.dashboards.v1.TileR\x05tilesX\x02\"\x91\x06\n" +
+	"\x05tiles\x18\t \x03(\v2\x1a.shared.dashboards.v1.TileR\x05tilesX\x02\"\xea\b\n" +
 	"\x04Tile\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12+\n" +
 	"\fdisplay_name\x18\x02 \x01(\tB\b\xbaH\x05r\x03\x18\x96\x01R\vdisplayName\x12*\n" +
-	"\vdescription\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xd0\x0fR\vdescription\x12\xaa\x03\n" +
-	"\x04spec\x18\x04 \x01(\v2$.shared.insights.v1.InsightQuerySpecB\xef\x02\xbaH\xeb\x02\xba\x01\xe7\x02\n" +
-	"\x12tile.spec_drawable\x12Ldashboards can't show segmentation insights, session metrics or usual ranges\x1a\x82\x02this.insight_type != shared.insights.v1.InsightType.INSIGHT_TYPE_SEGMENTATION&& this.insight_type != shared.insights.v1.InsightType.INSIGHT_TYPE_SESSION_STATS&& this.insight_type != shared.insights.v1.InsightType.INSIGHT_TYPE_USUAL_RANGE&& !has(this.session)R\x04spec\x12x\n" +
+	"\vdescription\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xd0\x0fR\vdescription\x12\xe3\x05\n" +
+	"\x04spec\x18\x04 \x01(\v2$.shared.insights.v1.InsightQuerySpecB\xa8\x05\xbaH\xa4\x05\xba\x01\xa0\x05\n" +
+	"\x12tile.spec_drawable\x12fdashboards can't show segmentation, session stats, usual ranges, or the session metrics ENTRY and EXIT\x1a\xa1\x04this.insight_type != shared.insights.v1.InsightType.INSIGHT_TYPE_SEGMENTATION&& this.insight_type != shared.insights.v1.InsightType.INSIGHT_TYPE_SESSION_STATS&& this.insight_type != shared.insights.v1.InsightType.INSIGHT_TYPE_USUAL_RANGE&& (!has(this.session) || this.session.metric in [  shared.insights.v1.SessionMetric.SESSION_METRIC_SESSIONS,  shared.insights.v1.SessionMetric.SESSION_METRIC_AVG_DURATION,  shared.insights.v1.SessionMetric.SESSION_METRIC_BOUNCE_RATE,  shared.insights.v1.SessionMetric.SESSION_METRIC_AVG_EVENTS_PER_SESSION])R\x04spec\x12x\n" +
 	"\bmarkdown\x18\x05 \x01(\tB\\\xbaHY\xba\x01N\n" +
 	"\x17tile.markdown_no_images\x12\x1dmarkdown can't contain images\x1a\x14!this.contains('![')r\x06\x10\x01\x18\xa0\x8d\x06R\bmarkdown\x12;\n" +
 	"\x05chart\x18\x06 \x01(\x0e2\x1b.shared.dashboards.v1.ChartB\b\xbaH\x05\x82\x01\x02\x10\x01R\x05chart\x12:\n" +
-	"\bposition\x18\a \x01(\v2\x1e.shared.dashboards.v1.PositionR\bpositionX\x02\"\xa9\x02\n" +
+	"\bposition\x18\a \x01(\v2\x1e.shared.dashboards.v1.PositionR\bposition\x12\x1e\n" +
+	"\n" +
+	"unreadable\x18\b \x01(\bR\n" +
+	"unreadableX\x02\"\xa9\x02\n" +
 	"\bPosition\x12\x17\n" +
 	"\x01x\x18\x01 \x01(\x05B\t\xbaH\x06\x1a\x04\x18\n" +
 	"(\x00R\x01x\x12\x19\n" +

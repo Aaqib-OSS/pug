@@ -2,6 +2,7 @@ package dashboards
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -108,9 +109,14 @@ type PatchDashboardResult struct {
 type patchTile struct {
 	id      string // empty for a new tile
 	payload TilePayload
+	row     *dbread.DashboardTile // the stored tile; nil for a new one
+	// kept is true if the call doesn't name the tile or the server can't read it.
+	// It is saved as it is, so that nothing a later release put there is lost.
+	kept    bool
 	label   string // names the tile in errors
 	placed  bool   // the call set its position
 	queried bool   // the call set its spec
+	viewed  bool   // the call set its view, or an insight type that has another
 	w, h    int32  // the size the call gave a new tile it didn't place; zero for its default
 }
 
@@ -161,7 +167,9 @@ func (s *Service) PatchDashboard(ctx context.Context, projectID string, in Patch
 	if len(tiles) > MaxDashboardTiles {
 		return PatchDashboardResult{}, ErrDashboardTileLimit
 	}
-	placeNewTiles(tiles)
+	if err := placeNewTiles(tiles); err != nil {
+		return PatchDashboardResult{}, recordServiceError(ctx, "failed to place new tiles for patch", err, attrs...)
+	}
 	if err := checkPlacement(tiles); err != nil {
 		return PatchDashboardResult{}, err
 	}
@@ -178,7 +186,7 @@ func (s *Service) PatchDashboard(ctx context.Context, projectID string, in Patch
 	meta.Tiles = make([]UpsertTileInput, len(tiles))
 	encoded := make([]EncodedTilePayload, len(tiles))
 	for i, t := range tiles {
-		enc, err := t.payload.Encode()
+		enc, err := t.encode()
 		if err != nil {
 			return PatchDashboardResult{}, recordServiceError(ctx, "failed to encode tile payload for patch", err,
 				append(attrs, slog.Int("tile_index", i))...)
@@ -285,13 +293,11 @@ func mergeTiles(ctx context.Context, stored []dbread.DashboardTile, in PatchDash
 		if removed[row.ID] {
 			continue
 		}
-		msg, err := TileToRPC(ctx, row)
-		if err != nil {
-			return nil, nil, recordServiceError(ctx, "failed to decode stored tile for patch", err,
-				slog.String("dashboard_id", row.DashboardID), slog.String("tile_id", row.ID))
-		}
-		t := patchTile{id: row.ID, payload: payloadFromTile(msg), label: "tile " + row.ID}
-		if i, ok := changes[row.ID]; ok {
+		t := patchTile{id: row.ID, payload: payloadFromTile(TileToRPC(ctx, row)), row: &row, label: "tile " + row.ID}
+		_, unreadable := t.payload.Content.(UnreadableTile)
+		i, named := changes[row.ID]
+		t.kept = unreadable || !named
+		if named {
 			if err := t.change(in.Tiles[i]); err != nil {
 				return nil, nil, err
 			}
@@ -313,8 +319,32 @@ func mergeTiles(ctx context.Context, stored []dbread.DashboardTile, in PatchDash
 	return tiles, callIdx, nil
 }
 
-// payloadFromTile is a stored tile's payload as Get returns it, so re-saving an
-// untouched tile reproduces its payload hash.
+// encode is what to save for the tile. Of a stored one, whatever the call doesn't
+// set stays as it is stored, with what a later release put there.
+func (t *patchTile) encode() (EncodedTilePayload, error) {
+	if t.kept {
+		return keepStored(*t.row, t.payload)
+	}
+	enc, err := t.payload.Encode()
+	if err != nil || t.row == nil {
+		return enc, err
+	}
+	enc.Compare, enc.Thresholds, enc.Header, enc.Visualization = t.row.Compare, t.row.Thresholds, t.row.Header, t.row.Visualization
+	if !t.viewed {
+		enc.ViewMode = t.row.ViewMode
+	}
+	if !t.placed {
+		enc.Position = t.row.Position
+	}
+	// Not the hash of what this server can read: a later save that only drops the
+	// rest has that hash, and would write nothing.
+	hash := sha256.Sum256(enc.PayloadHash)
+	enc.PayloadHash = hash[:]
+	return enc, nil
+}
+
+// payloadFromTile is a stored tile's payload as Get returns it, so re-saving a tile
+// the server can read reproduces its payload hash.
 func payloadFromTile(msg *dashboardsv1.DashboardTile) TilePayload {
 	p := TilePayload{
 		DisplayName:   msg.GetDisplayName(),
@@ -331,6 +361,8 @@ func payloadFromTile(msg *dashboardsv1.DashboardTile) TilePayload {
 		p.Content = InsightTile{Spec: msg.GetInsight().GetSpec()}
 	case dashboardsv1.DashboardTile_Markdown_case:
 		p.Content = MarkdownTile{Body: msg.GetMarkdown().GetBody()}
+	case dashboardsv1.DashboardTile_Unreadable_case:
+		p.Content = UnreadableTile{}
 	case dashboardsv1.DashboardTile_Content_not_set_case:
 	}
 	return p
@@ -387,6 +419,10 @@ func (t *patchTile) change(c PatchTileInput) error {
 		if c.Markdown != nil {
 			p.Content = MarkdownTile{Body: *c.Markdown}
 		}
+	case UnreadableTile:
+		if c.Spec != nil || c.Markdown != nil || c.ViewMode != dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_UNSPECIFIED {
+			return &InvalidTileError{Message: t.label + " can't be shown right now, so only its display_name, description and position can change"}
+		}
 	}
 	if c.Position != nil {
 		p.Position = c.Position
@@ -405,10 +441,12 @@ var chartDefaults = map[insightsv1.InsightType]dashboardsv1.DashboardTileViewMod
 // fixedViews are the only views the other insight types take, matching the
 // demo dashboards.
 var fixedViews = map[insightsv1.InsightType]dashboardsv1.DashboardTileViewMode{
-	insightsv1.InsightType_INSIGHT_TYPE_FUNNEL:    dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_BAR_GROUPED,
-	insightsv1.InsightType_INSIGHT_TYPE_RETENTION: dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_TABLE,
-	insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW: dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_SANKEY,
-	insightsv1.InsightType_INSIGHT_TYPE_MAP:       dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_MAP,
+	insightsv1.InsightType_INSIGHT_TYPE_FUNNEL:       dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_BAR_GROUPED,
+	insightsv1.InsightType_INSIGHT_TYPE_RETENTION:    dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_TABLE,
+	insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW:    dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_SANKEY,
+	insightsv1.InsightType_INSIGHT_TYPE_MAP:          dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_MAP,
+	insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN:    dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_HOW_OFTEN,
+	insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR: dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_WEEKDAY_HOUR,
 }
 
 // setView applies the call's chart, or gives a new or retyped insight tile its
@@ -427,7 +465,10 @@ func (t *patchTile) setView(chart dashboardsv1.DashboardTileViewMode, retyped bo
 		t.payload.ViewMode = def
 	case isInsight && retyped:
 		t.payload.ViewMode = fixedViews[insightType]
+	default:
+		return nil
 	}
+	t.viewed = true
 	return nil
 }
 
@@ -452,6 +493,8 @@ func defaultSize(p TilePayload) (w, h int32) {
 	case insightsv1.InsightType_INSIGHT_TYPE_TRENDS,
 		insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION,
 		insightsv1.InsightType_INSIGHT_TYPE_TOP_K,
+		insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN,
+		insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR,
 		// These two never reach here: tile.spec_drawable, insight_tile.no_session_stats
 		// and insight_tile.no_usual_range refuse them.
 		insightsv1.InsightType_INSIGHT_TYPE_SESSION_STATS,
@@ -468,7 +511,9 @@ func defaultSize(p TilePayload) (w, h int32) {
 		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_BAR_STACKED,
 		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_PIE,
 		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_SANKEY,
-		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_MAP:
+		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_MAP,
+		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_HOW_OFTEN,
+		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_WEEKDAY_HOUR:
 	}
 	return 6 * UnitsPerColumn, 22
 }
@@ -523,17 +568,25 @@ func (a rect) overlaps(b rect) bool {
 
 // placeNewTiles puts each new tile the call didn't place below the lowest tile,
 // filling rows left to right. Every tile in a row takes the row's height, but for
-// one the call sized.
-func placeNewTiles(tiles []patchTile) {
+// one the call sized. It fails if a stored tile's position can't be read, since a
+// new tile could then cover that one.
+func placeNewTiles(tiles []patchTile) error {
 	var bottom int32
 	var pending []int
+	var lost string // a stored tile whose position can't be read
 	for i, t := range tiles {
 		if t.id == "" && t.payload.Position == nil {
 			pending = append(pending, i)
 			continue
 		}
+		if t.payload.Position == nil && t.row != nil && len(t.row.Position) > 0 {
+			lost = t.id
+		}
 		r := t.rect()
 		bottom = max(bottom, r.y+r.h)
+	}
+	if lost != "" && len(pending) > 0 {
+		return fmt.Errorf("can't read the position of tile %s", lost)
 	}
 
 	x, y, rowH := int32(0), bottom, int32(0)
@@ -560,6 +613,7 @@ func placeNewTiles(tiles []patchTile) {
 		x += w
 	}
 	endRow()
+	return nil
 }
 
 // checkPlacement refuses a tile the call placed that is shorter than its floor

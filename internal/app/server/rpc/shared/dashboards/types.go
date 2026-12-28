@@ -27,6 +27,8 @@ func tileToRPC(msg *dashboardsv1.DashboardTile) *shareddashboardsv1.Tile {
 		}
 	case dashboardsv1.DashboardTile_Markdown_case:
 		tile.SetMarkdown(msg.GetMarkdown().GetBody())
+	case dashboardsv1.DashboardTile_Unreadable_case:
+		tile.SetUnreadable(true)
 	case dashboardsv1.DashboardTile_Content_not_set_case:
 	}
 	return tile
@@ -54,7 +56,9 @@ func chartFromView(insightType insightsv1.InsightType, view dashboardsv1.Dashboa
 	case dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_KPI:
 		return shareddashboardsv1.Chart_CHART_KPI.Enum()
 	case dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_SANKEY,
-		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_MAP:
+		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_MAP,
+		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_HOW_OFTEN,
+		dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_WEEKDAY_HOUR:
 	}
 	return nil
 }
