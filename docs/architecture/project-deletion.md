@@ -77,6 +77,20 @@ Every table leads its sort key with `project_id`.
 | `event_names` | event names seen | delete |
 | `property_keys_event_monthly` | property keys seen, per month | delete |
 | `property_keys_profile_current` | profile property keys | none. It rebuilds itself from `profiles` every 5 minutes. The job only checks it is empty. |
+| `recording_chunks` | a row per session replay chunk, saying where its bytes are | delete |
+| `recording_sessions` | session replay's per-session summaries | delete |
+
+### File storage
+
+Session replay stores its files under `recordings/<day>/<project_id>/`. Once
+nothing else is left, each pass lists the stored days and deletes the project's
+prefix on every one of them. The deletion finishes only after a pass deletes
+nothing, so an object stored in the meantime goes too. A chunk saved after that
+brings rows with it, which reopen the deletion like any rows that come back. A
+purge job without file storage leaves the recording tables alone and waits, with
+an error naming the missing storage, since once their rows went nothing would say
+that any files are left; the first pass that has the storage queues their delete
+at the next round.
 
 ### Redis
 
@@ -102,7 +116,7 @@ a deleted project's answers, and `pug cron tiles` only looks at live projects.
 | `usage_daily` rows | the org's billing record | the usage prune, at about 13 months |
 | `usage_periods` rows | org totals, with no project column | kept |
 | the `project_deletions` row | proof of the deletion, with no personal data | kept |
-| NATS copies | Every stream keeps every message for 30 days, processed or not. Subjects carry no project id, so a deletion cannot pick them out. | 30 days |
+| NATS copies | Every stream but `recordings`, which drops a chunk once it is saved, keeps every message for 30 days, processed or not. Subjects carry no project id, so a deletion cannot pick them out. | 30 days |
 | logs and traces | they carry the project id, not event data | telemetry retention |
 | pug's own product analytics | when configured, the app sends the project's id and name as traits of the signed-in customer | kept |
 | backups | the deployment's own | their rotation |
@@ -285,7 +299,9 @@ lower a period's count.
 3. Before any delete, the job counts the project's events per day one last time,
    over its org's current period and the month to date. It uses the meter's query, filtered to
    the project, and stores the result in the same transaction that sets
-   `deleting`. This runs once per deletion, because a row never goes back to
+   `deleting`. It counts the project's recordings too. If either count fails,
+   nothing is deleted and the next pass tries again, since what is deleted can't
+   be counted later. This runs once per deletion, because a row never goes back to
    `pending`. A reopen goes from `done` straight to `deleting`. Counting again
    then would overwrite the frozen days with only the late rows. A row without
    `org_id` skips the count. That project was deleted before this shipped, and

@@ -553,6 +553,12 @@ func TestRoleGatedRPCsAreGated(t *testing.T) {
 
 		"/dashboard.trackinghealth.v1.TrackingHealthService/GetTrackingHealth": true,
 		"/shared.trackinghealth.v1.TrackingHealthService/GetTrackingHealth":    true,
+
+		"/dashboard.recordings.v1.RecordingsService/GetRecordingStatus":  true,
+		"/dashboard.recordings.v1.RecordingsService/ListRecordings":      true,
+		"/dashboard.recordings.v1.RecordingsService/GetRecording":        true,
+		"/dashboard.recordings.v1.RecordingsService/ListRecordingChunks": true,
+		"/dashboard.recordings.v1.RecordingsService/EstimateRecordings":  true,
 	}
 
 	for proc := range roleGated {
@@ -811,6 +817,8 @@ func TestSelfWriteRPCs(t *testing.T) {
 		"/sdk.profiles.v1.ProfilesSDKService/Identify":                   false,
 		"/sdk.profiles.v1.ProfilesSDKService/BatchIdentify":              false,
 		"/sdk.events.v1.EventsService/BatchCreate":                       false,
+		"/sdk.recordings.v1.RecordingsService/GetRecordingSettings":      false,
+		"/sdk.recordings.v1.RecordingsService/UploadRecordingChunk":      false,
 	}
 
 	for proc, want := range selfWrite {

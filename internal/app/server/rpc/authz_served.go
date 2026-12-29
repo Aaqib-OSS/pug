@@ -16,6 +16,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/mcpgrants/v1/mcpgrantsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/orgs/v1/orgsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/projects/v1/projectsv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/dashboard/recordings/v1/recordingsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/trackinghealth/v1/trackinghealthv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/usage/v1/usagev1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/public/auth/v1/authv1connect"
@@ -23,6 +24,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/public/protocol/v1/protocolv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/events/v1/eventsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/profiles/v1/sdkprofilesv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/sdk/recordings/v1/sdkrecordingsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/activity/v1/activityv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/alerts/v1/sharedalertsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/annotations/v1/sharedannotationsv1connect"
@@ -60,6 +62,7 @@ var servedServices = []struct {
 	{mcpgrantsv1connect.MCPGrantsServiceName, reflect.TypeFor[mcpgrantsv1connect.MCPGrantsServiceHandler]()},
 	{usagev1connect.UsageServiceName, reflect.TypeFor[usagev1connect.UsageServiceHandler]()},
 	{billingv1connect.BillingServiceName, reflect.TypeFor[billingv1connect.BillingServiceHandler]()},
+	{recordingsv1connect.RecordingsServiceName, reflect.TypeFor[recordingsv1connect.RecordingsServiceHandler]()},
 	{alertsv1connect.AlertsServiceName, reflect.TypeFor[alertsv1connect.AlertsServiceHandler]()},
 	{ideasv1connect.IdeasServiceName, reflect.TypeFor[ideasv1connect.IdeasServiceHandler]()},
 	{trackinghealthv1connect.TrackingHealthServiceName, reflect.TypeFor[trackinghealthv1connect.TrackingHealthServiceHandler]()},
@@ -76,6 +79,7 @@ var servedServices = []struct {
 	{profilesv1connect.ProfilesServiceName, reflect.TypeFor[profilesv1connect.ProfilesServiceHandler]()},
 	{sdkprofilesv1connect.ProfilesSDKServiceName, reflect.TypeFor[sdkprofilesv1connect.ProfilesSDKServiceHandler]()},
 	{eventsv1connect.EventsServiceName, reflect.TypeFor[eventsv1connect.EventsServiceHandler]()},
+	{sdkrecordingsv1connect.RecordingsServiceName, reflect.TypeFor[sdkrecordingsv1connect.RecordingsServiceHandler]()},
 }
 
 // servedProcedures returns every RPC procedure the server can serve, derived by

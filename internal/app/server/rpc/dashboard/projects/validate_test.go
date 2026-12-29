@@ -43,6 +43,45 @@ func TestUpdateMetaRequest_FullyEmptyIsValid(t *testing.T) {
 	}
 }
 
+// An update replaces the recording settings whole, so one left out must be refused: read
+// as its zero, it would switch recording or masking off. No triggers and no cap mean what
+// they say.
+func TestUpdateMetaRequest_RecordingNeedsEverySetting(t *testing.T) {
+	validate := func(rec *projectsv1.RecordingSettings) error {
+		return protovalidate.Validate(projectsv1.UpdateMetaRequest_builder{Recording: rec}.Build())
+	}
+	least := on()
+	least.ClearTriggers()
+	least.ClearMonthlyCap()
+	if err := validate(least); err != nil {
+		t.Fatalf("settings without triggers or a cap: %v", err)
+	}
+	for name, clearOne := range map[string]func(*projectsv1.RecordingSettings){
+		"enabled":       (*projectsv1.RecordingSettings).ClearEnabled,
+		"share":         (*projectsv1.RecordingSettings).ClearShare,
+		"min_duration":  (*projectsv1.RecordingSettings).ClearMinDuration,
+		"mask_all_text": (*projectsv1.RecordingSettings).ClearMaskAllText,
+	} {
+		rec := on()
+		clearOne(rec)
+		if err := validate(rec); err == nil {
+			t.Errorf("settings without %s are accepted", name)
+		}
+	}
+}
+
+// A trigger names an event's kind, so it takes the longest one ingest does.
+func TestUpdateMetaRequest_TriggerTakesTheLongestKind(t *testing.T) {
+	for length, valid := range map[int]bool{255: true, 256: false} {
+		rec := on()
+		rec.GetTriggers().SetEventNames([]string{strings.Repeat("k", length)})
+		err := protovalidate.Validate(projectsv1.UpdateMetaRequest_builder{Recording: rec}.Build())
+		if (err == nil) != valid {
+			t.Errorf("an event name of %d characters: err = %v, want valid = %v", length, err, valid)
+		}
+	}
+}
+
 // ----- API key requests -----
 
 // kind is the one field a client cannot get wrong quietly: an unset or unknown

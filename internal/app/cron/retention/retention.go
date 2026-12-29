@@ -1,6 +1,6 @@
 // Package retention runs one retention pass: it moves every org's retention state
-// on, deletes the event history past each org's cut, then returns. Scheduling is
-// the deployment's job (a daily k8s CronJob).
+// on, deletes the recordings and the event history past each org's lengths, then
+// returns. Scheduling is the deployment's job (a daily k8s CronJob).
 package retention
 
 import (
@@ -16,6 +16,7 @@ import (
 	coreretention "github.com/pug-sh/pug/internal/core/retention"
 	chdb "github.com/pug-sh/pug/internal/deps/clickhouse"
 	"github.com/pug-sh/pug/internal/deps/postgres"
+	"github.com/pug-sh/pug/internal/deps/s3store"
 	"github.com/pug-sh/pug/internal/deps/telemetry"
 	"github.com/pug-sh/pug/internal/slogx"
 	"github.com/sethvargo/go-envconfig"
@@ -23,7 +24,7 @@ import (
 )
 
 // passTimeout bounds one pass. The lock is held throughout, so a hang would turn
-// every later run into a green no-op. The deletes are queued, not waited on.
+// every later run into a green no-op. The deletes of events are queued, not waited on.
 const passTimeout = 30 * time.Minute
 
 // Run passes once and returns. The error is the CronJob's exit code; lock
@@ -82,6 +83,18 @@ func Run(ctx context.Context) error {
 		return setupFailed(ctx, "entitlement service", err)
 	}
 	svc := coreretention.NewService(pgW, ch, ents, cfg)
+	// The server's storage settings. Unset, the pass fails once a recording is due.
+	var storeCfg s3store.Config
+	if err := envconfig.Process(ctx, &storeCfg); err != nil {
+		return setupFailed(ctx, "recordings storage config", err)
+	}
+	store, err := s3store.New(ctx, storeCfg)
+	if err != nil {
+		return setupFailed(ctx, "recordings storage", err)
+	}
+	if store != nil {
+		svc = svc.WithRecordings(store)
+	}
 	err = cron.WithLock(ctx, pgW, cron.JobRetention, func(ctx context.Context) error {
 		return svc.Pass(ctx, time.Now().UTC())
 	})

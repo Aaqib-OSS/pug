@@ -111,7 +111,12 @@ func (f *fixture) waitForDeletesOn(t *testing.T, tables ...string) {
 // kill kills a batch's mutations on table, as an operator might, and waits until they are gone.
 func (f *fixture) kill(t *testing.T, table, batchID string) {
 	t.Helper()
-	mk := "erasure:" + batchID + ":"
+	f.killNamed(t, table, "erasure:"+batchID+":")
+}
+
+// killNamed kills the mutations on table whose command holds mk, and waits until they are gone.
+func (f *fixture) killNamed(t *testing.T, table, mk string) {
+	t.Helper()
 	if err := f.ch.Conn.Exec(t.Context(),
 		"KILL MUTATION WHERE database = currentDatabase() AND table = ? AND position(command, ?) > 0", table, mk); err != nil {
 		t.Fatalf("kill the %s mutation: %v", table, err)
@@ -465,6 +470,10 @@ func TestCompletionWaitsForANoteBeingSaved(t *testing.T) {
 			waiting = f.waitsOnAnnotations(t)
 		}
 	}
+	var waited time.Time
+	if err := f.pg.PgW.QueryRow(t.Context(), "select clock_timestamp()").Scan(&waited); err != nil {
+		t.Fatalf("read the time: %v", err)
+	}
 	if err := tx.Commit(t.Context()); err != nil {
 		t.Fatalf("commit the note: %v", err)
 	}
@@ -475,6 +484,15 @@ func TestCompletionWaitsForANoteBeingSaved(t *testing.T) {
 	}
 
 	f.wantCompleted(t, id)
+	// `pug cron recordings` erases a chunk that arrived before completed_at, so it must not be when
+	// the wait began.
+	var covers bool
+	if err := f.pg.PgW.QueryRow(t.Context(), "select completed_at > $2 from compliance_requests where id = $1", id, waited).Scan(&covers); err != nil {
+		t.Fatalf("read completed_at: %v", err)
+	}
+	if !covers {
+		t.Error("completed_at is before the completion stopped waiting")
+	}
 	if f.hasChartQuery(t, note) {
 		t.Error("a note saved while the request completed keeps its chart query naming the person")
 	}

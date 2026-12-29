@@ -144,35 +144,39 @@ type BillingCheckoutSession struct {
 }
 
 type BillingEntitlement struct {
-	AnchorDay              pgtype.Int2
-	ContractEndsAt         pgtype.Timestamptz
-	CreateTime             pgtype.Timestamptz
-	DisplayNameOverride    pgtype.Text
-	IncludedEventsOverride pgtype.Int8
-	Note                   string
-	OrgID                  string
-	PlanSlug               string
-	RetentionDaysOverride  pgtype.Int8
-	UpdateTime             pgtype.Timestamptz
-	ProviderProductID      pgtype.Text
-	BasePlanSlug           pgtype.Text
+	AnchorDay               pgtype.Int2
+	ContractEndsAt          pgtype.Timestamptz
+	CreateTime              pgtype.Timestamptz
+	DisplayNameOverride     pgtype.Text
+	IncludedEventsOverride  pgtype.Int8
+	Note                    string
+	OrgID                   string
+	PlanSlug                string
+	RetentionDaysOverride   pgtype.Int8
+	UpdateTime              pgtype.Timestamptz
+	ProviderProductID       pgtype.Text
+	BasePlanSlug            pgtype.Text
+	RecordingsMonthlyLimit  pgtype.Int8
+	RecordingsRetentionDays pgtype.Int8
 }
 
 type BillingEntitlementHistory struct {
-	Actor                  string
-	AnchorDay              pgtype.Int2
-	ChangedAt              pgtype.Timestamptz
-	ContractEndsAt         pgtype.Timestamptz
-	DisplayNameOverride    pgtype.Text
-	ID                     string
-	IncludedEventsOverride pgtype.Int8
-	Note                   string
-	OrgID                  string
-	PlanSlug               pgtype.Text
-	RetentionDaysOverride  pgtype.Int8
-	TrialEndsAt            pgtype.Timestamptz
-	ProviderProductID      pgtype.Text
-	BasePlanSlug           pgtype.Text
+	Actor                   string
+	AnchorDay               pgtype.Int2
+	ChangedAt               pgtype.Timestamptz
+	ContractEndsAt          pgtype.Timestamptz
+	DisplayNameOverride     pgtype.Text
+	ID                      string
+	IncludedEventsOverride  pgtype.Int8
+	Note                    string
+	OrgID                   string
+	PlanSlug                pgtype.Text
+	RetentionDaysOverride   pgtype.Int8
+	TrialEndsAt             pgtype.Timestamptz
+	ProviderProductID       pgtype.Text
+	BasePlanSlug            pgtype.Text
+	RecordingsMonthlyLimit  pgtype.Int8
+	RecordingsRetentionDays pgtype.Int8
 }
 
 type BillingMeterPeriod struct {
@@ -476,15 +480,22 @@ type ProfileDevice struct {
 }
 
 type Project struct {
-	CreateTime        pgtype.Timestamptz
-	DisplayName       string
-	FcmServiceJson    pgtype.Text
-	ID                string
-	OrgID             string
-	ReportingTimezone string
-	UpdateTime        pgtype.Timestamptz
-	DeletionTime      pgtype.Timestamptz
-	DefaultTheme      string
+	CreateTime             pgtype.Timestamptz
+	DisplayName            string
+	FcmServiceJson         pgtype.Text
+	ID                     string
+	OrgID                  string
+	ReportingTimezone      string
+	UpdateTime             pgtype.Timestamptz
+	DeletionTime           pgtype.Timestamptz
+	DefaultTheme           string
+	RecordingEnabled       bool
+	RecordingShare         float64
+	RecordingMinDurationMs int32
+	RecordingMonthlyCap    int64
+	RecordingMaskAllText   bool
+	RecordingTriggers      []byte
+	RecordingCapped        bool
 }
 
 type ProjectDeletion struct {
@@ -543,28 +554,35 @@ type ReleaseSite struct {
 }
 
 type RetentionState struct {
-	Days         pgtype.Int8
-	ExpiredBy    pgtype.Text
-	OrgID        string
-	PendingDays  pgtype.Int8
-	PendingSince pgtype.Timestamptz
-	UpdateTime   pgtype.Timestamptz
+	Days                  pgtype.Int8
+	ExpiredBy             pgtype.Text
+	OrgID                 string
+	PendingDays           pgtype.Int8
+	PendingSince          pgtype.Timestamptz
+	UpdateTime            pgtype.Timestamptz
+	RecordingDays         int64
+	RecordingPendingDays  pgtype.Int8
+	RecordingPendingSince pgtype.Timestamptz
 }
 
 type UsageDaily struct {
-	Day        pgtype.Date
-	EventCount int64
-	OrgID      string
-	ProjectID  string
-	UpdateTime pgtype.Timestamptz
+	Day               pgtype.Date
+	EventCount        int64
+	OrgID             string
+	ProjectID         string
+	UpdateTime        pgtype.Timestamptz
+	WebRecordingCount int64
+	AppRecordingCount int64
 }
 
 type UsagePeriod struct {
-	EventCount      int64
-	OrgID           string
-	PeriodEnd       pgtype.Timestamptz
-	PeriodStart     pgtype.Timestamptz
-	UsageComputedAt pgtype.Timestamptz
+	EventCount        int64
+	OrgID             string
+	PeriodEnd         pgtype.Timestamptz
+	PeriodStart       pgtype.Timestamptz
+	UsageComputedAt   pgtype.Timestamptz
+	WebRecordingCount int64
+	AppRecordingCount int64
 }
 
 type WeekSummary struct {

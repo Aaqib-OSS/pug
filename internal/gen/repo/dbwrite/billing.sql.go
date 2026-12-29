@@ -156,7 +156,7 @@ func (q *Queries) FillBillingSubscriptionGracePeriodEndsAt(ctx context.Context, 
 }
 
 const getBillingEntitlementForUpdate = `-- name: GetBillingEntitlementForUpdate :one
-select anchor_day, contract_ends_at, create_time, display_name_override, included_events_override, note, org_id, plan_slug, retention_days_override, update_time, provider_product_id, base_plan_slug from billing_entitlements where org_id = $1 for update
+select anchor_day, contract_ends_at, create_time, display_name_override, included_events_override, note, org_id, plan_slug, retention_days_override, update_time, provider_product_id, base_plan_slug, recordings_monthly_limit, recordings_retention_days from billing_entitlements where org_id = $1 for update
 `
 
 // Returns no rows for an org that has never been touched, which is normal.
@@ -176,6 +176,8 @@ func (q *Queries) GetBillingEntitlementForUpdate(ctx context.Context, orgID stri
 		&i.UpdateTime,
 		&i.ProviderProductID,
 		&i.BasePlanSlug,
+		&i.RecordingsMonthlyLimit,
+		&i.RecordingsRetentionDays,
 	)
 	return i, err
 }
@@ -184,27 +186,29 @@ const insertBillingEntitlementHistory = `-- name: InsertBillingEntitlementHistor
 insert into billing_entitlement_history (
   actor, anchor_day, base_plan_slug, contract_ends_at, display_name_override,
   id, included_events_override, note, org_id, plan_slug, provider_product_id,
-  retention_days_override
+  recordings_monthly_limit, recordings_retention_days, retention_days_override
 ) values (
   $1, $2, $3, $4, $5,
   $6, $7, $8, $9, $10, $11,
-  $12
+  $12, $13, $14
 )
 `
 
 type InsertBillingEntitlementHistoryParams struct {
-	Actor                  string
-	AnchorDay              pgtype.Int2
-	BasePlanSlug           pgtype.Text
-	ContractEndsAt         pgtype.Timestamptz
-	DisplayNameOverride    pgtype.Text
-	ID                     string
-	IncludedEventsOverride pgtype.Int8
-	Note                   string
-	OrgID                  string
-	PlanSlug               pgtype.Text
-	ProviderProductID      pgtype.Text
-	RetentionDaysOverride  pgtype.Int8
+	Actor                   string
+	AnchorDay               pgtype.Int2
+	BasePlanSlug            pgtype.Text
+	ContractEndsAt          pgtype.Timestamptz
+	DisplayNameOverride     pgtype.Text
+	ID                      string
+	IncludedEventsOverride  pgtype.Int8
+	Note                    string
+	OrgID                   string
+	PlanSlug                pgtype.Text
+	ProviderProductID       pgtype.Text
+	RecordingsMonthlyLimit  pgtype.Int8
+	RecordingsRetentionDays pgtype.Int8
+	RetentionDaysOverride   pgtype.Int8
 }
 
 func (q *Queries) InsertBillingEntitlementHistory(ctx context.Context, arg InsertBillingEntitlementHistoryParams) error {
@@ -220,6 +224,8 @@ func (q *Queries) InsertBillingEntitlementHistory(ctx context.Context, arg Inser
 		arg.OrgID,
 		arg.PlanSlug,
 		arg.ProviderProductID,
+		arg.RecordingsMonthlyLimit,
+		arg.RecordingsRetentionDays,
 		arg.RetentionDaysOverride,
 	)
 	return err
@@ -241,8 +247,8 @@ type InsertBillingWebhookDeliveryParams struct {
 }
 
 // The provider's retry reuses its webhook id, so the primary key dedups it. The
-// returned row tells a retry from a first delivery -- an unprocessed row died
-// mid-apply -- so this deliberately does not swallow the conflict.
+// returned row tells a retry from a first delivery (an unprocessed row died
+// mid-apply), so this deliberately does not swallow the conflict.
 func (q *Queries) InsertBillingWebhookDelivery(ctx context.Context, arg InsertBillingWebhookDeliveryParams) (BillingWebhookDelivery, error) {
 	row := q.db.QueryRow(ctx, insertBillingWebhookDelivery,
 		arg.EventType,
@@ -330,11 +336,11 @@ const upsertBillingEntitlement = `-- name: UpsertBillingEntitlement :one
 insert into billing_entitlements (
   anchor_day, base_plan_slug, contract_ends_at, display_name_override,
   included_events_override, note, org_id, plan_slug, provider_product_id,
-  retention_days_override
+  recordings_monthly_limit, recordings_retention_days, retention_days_override
 ) values (
   $1, $2, $3, $4,
   $5, $6, $7, $8, $9,
-  $10
+  $10, $11, $12
 )
 on conflict (org_id) do update
 set anchor_day = excluded.anchor_day,
@@ -345,21 +351,25 @@ set anchor_day = excluded.anchor_day,
     note = excluded.note,
     plan_slug = excluded.plan_slug,
     provider_product_id = excluded.provider_product_id,
+    recordings_monthly_limit = excluded.recordings_monthly_limit,
+    recordings_retention_days = excluded.recordings_retention_days,
     retention_days_override = excluded.retention_days_override
-returning anchor_day, contract_ends_at, create_time, display_name_override, included_events_override, note, org_id, plan_slug, retention_days_override, update_time, provider_product_id, base_plan_slug
+returning anchor_day, contract_ends_at, create_time, display_name_override, included_events_override, note, org_id, plan_slug, retention_days_override, update_time, provider_product_id, base_plan_slug, recordings_monthly_limit, recordings_retention_days
 `
 
 type UpsertBillingEntitlementParams struct {
-	AnchorDay              pgtype.Int2
-	BasePlanSlug           pgtype.Text
-	ContractEndsAt         pgtype.Timestamptz
-	DisplayNameOverride    pgtype.Text
-	IncludedEventsOverride pgtype.Int8
-	Note                   string
-	OrgID                  string
-	PlanSlug               string
-	ProviderProductID      pgtype.Text
-	RetentionDaysOverride  pgtype.Int8
+	AnchorDay               pgtype.Int2
+	BasePlanSlug            pgtype.Text
+	ContractEndsAt          pgtype.Timestamptz
+	DisplayNameOverride     pgtype.Text
+	IncludedEventsOverride  pgtype.Int8
+	Note                    string
+	OrgID                   string
+	PlanSlug                string
+	ProviderProductID       pgtype.Text
+	RecordingsMonthlyLimit  pgtype.Int8
+	RecordingsRetentionDays pgtype.Int8
+	RetentionDaysOverride   pgtype.Int8
 }
 
 // Full replace, never coalesce: the caller has already merged its change over
@@ -375,6 +385,8 @@ func (q *Queries) UpsertBillingEntitlement(ctx context.Context, arg UpsertBillin
 		arg.OrgID,
 		arg.PlanSlug,
 		arg.ProviderProductID,
+		arg.RecordingsMonthlyLimit,
+		arg.RecordingsRetentionDays,
 		arg.RetentionDaysOverride,
 	)
 	var i BillingEntitlement
@@ -391,6 +403,8 @@ func (q *Queries) UpsertBillingEntitlement(ctx context.Context, arg UpsertBillin
 		&i.UpdateTime,
 		&i.ProviderProductID,
 		&i.BasePlanSlug,
+		&i.RecordingsMonthlyLimit,
+		&i.RecordingsRetentionDays,
 	)
 	return i, err
 }

@@ -19,6 +19,7 @@ import (
 	ideascron "github.com/pug-sh/pug/internal/app/cron/ideas"
 	notescron "github.com/pug-sh/pug/internal/app/cron/notes"
 	purgecron "github.com/pug-sh/pug/internal/app/cron/purge"
+	recordingscron "github.com/pug-sh/pug/internal/app/cron/recordings"
 	releasescron "github.com/pug-sh/pug/internal/app/cron/releases"
 	retentioncron "github.com/pug-sh/pug/internal/app/cron/retention"
 	tilescron "github.com/pug-sh/pug/internal/app/cron/tiles"
@@ -307,7 +308,7 @@ var cronIdeasCmd = &cobra.Command{
 
 var cronRetentionCmd = &cobra.Command{
 	Use:   "retention",
-	Short: "Run a retention pass; with PUG_RETENTION_ENABLED off it only logs what it would delete",
+	Short: "Delete recordings and events past their org's lengths; with PUG_RETENTION_ENABLED off it only logs the events",
 	Run:   run(retentioncron.Run),
 }
 
@@ -316,6 +317,13 @@ var cronTilesCmd = &cobra.Command{
 	Short: "Run a pass keeping slow dashboard tiles' stored answers recent",
 	Args:  cobra.NoArgs,
 	Run:   run(tilescron.Run),
+}
+
+var cronRecordingsCmd = &cobra.Command{
+	Use:   "recordings",
+	Short: "Run a pass saving uploaded session replay chunks; without file storage it does nothing",
+	Args:  cobra.NoArgs,
+	Run:   run(recordingscron.Run),
 }
 
 var (
@@ -480,10 +488,11 @@ var devCmd = &cobra.Command{
 		fmt.Println()
 
 		// Listed but not started: all are CronJobs in deploys, so dev has to say so,
-		// or usage reads back as "never metered", deleted projects keep their data
-		// and erasure requests stay pending.
+		// or usage reads back as "never metered", deleted projects keep their data,
+		// erasure requests stay pending and recordings never show up.
 		fmt.Println(bold + "Jobs:" + reset)
 		fmt.Println("  "+yellow+"Usage metering:"+reset, "not scheduled; run", cyan+"pug cron usage"+reset, "for one pass")
+		fmt.Println("  "+yellow+"Recordings:"+reset, "not scheduled; run", cyan+"pug cron recordings"+reset, "for one pass")
 		fmt.Println("  "+yellow+"Project purge:"+reset, "not scheduled; run", cyan+"pug cron purge"+reset, "for one pass")
 		fmt.Println("  "+yellow+"Erasure:"+reset, "not scheduled; run", cyan+"pug cron erasure"+reset, "for one pass")
 		fmt.Println("  "+yellow+"Retention:"+reset, "not scheduled; run", cyan+"pug cron retention"+reset, "for one pass")
@@ -593,6 +602,7 @@ func init() {
 	cronCmd.AddCommand(cronWeeklyCmd)
 	cronCmd.AddCommand(cronReleasesCmd)
 	cronCmd.AddCommand(cronIdeasCmd)
+	cronCmd.AddCommand(cronRecordingsCmd)
 	rootCmd.AddCommand(cronCmd)
 
 	rootCmd.AddCommand(affiliatesCmd)
