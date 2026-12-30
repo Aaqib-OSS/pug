@@ -24,6 +24,7 @@ import (
 	"github.com/pug-sh/pug/internal/app/server/rpc/dashboard/customers"
 	dashboardsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/dashboards"
 	ideasrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/ideas"
+	insightsharesrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/insightshares"
 	mcpgrantsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/mcpgrants"
 	orgsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/orgs"
 	"github.com/pug-sh/pug/internal/app/server/rpc/dashboard/projects"
@@ -63,12 +64,14 @@ import (
 	coregoals "github.com/pug-sh/pug/internal/core/goals"
 	coreideas "github.com/pug-sh/pug/internal/core/ideas"
 	coreinsights "github.com/pug-sh/pug/internal/core/insights"
+	coreinsightshares "github.com/pug-sh/pug/internal/core/insightshares"
 	coreorgs "github.com/pug-sh/pug/internal/core/orgs"
 	coreprofiles "github.com/pug-sh/pug/internal/core/profiles"
 	coreprojects "github.com/pug-sh/pug/internal/core/projects"
 	corerecordings "github.com/pug-sh/pug/internal/core/recordings"
 	"github.com/pug-sh/pug/internal/core/recordings/eligibility"
 	corereleases "github.com/pug-sh/pug/internal/core/releases"
+	"github.com/pug-sh/pug/internal/core/sharelinks"
 	coretrackinghealth "github.com/pug-sh/pug/internal/core/trackinghealth"
 	coreusage "github.com/pug-sh/pug/internal/core/usage"
 	"github.com/pug-sh/pug/internal/core/weeksummary"
@@ -82,6 +85,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/customers/v1/customersv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/dashboards/v1/dashboardsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/ideas/v1/ideasv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/dashboard/insightshares/v1/insightsharesv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/mcpgrants/v1/mcpgrantsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/orgs/v1/orgsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/projects/v1/projectsv1connect"
@@ -162,6 +166,10 @@ func start(ctx context.Context, d *deps) error {
 	orgsSvc := coreorgs.NewServiceWithRoleCache(d.pgRo, d.pgW, d.nats, d.redis.Unwrap()).WithSSOConnections(sso.cipher, sso.checkIssuer)
 	insightsExecutor := newInsightsExecutor(ctx, d)
 	insightsSvc := coreinsights.NewService(insightsExecutor, d.redis.Unwrap())
+	shareGate, err := sharelinks.NewGate(d.jwtKey, d.redis.Unwrap(), time.Now)
+	if err != nil {
+		return err
+	}
 
 	handlerOpts := pogrpc.HandlerOptions(d.otelInterceptor, d.authz, orgsSvc)
 
@@ -188,8 +196,11 @@ func start(ctx context.Context, d *deps) error {
 		appverificationrpc.NewServer(appverification.NewService(d.pgW)), handlerOpts)
 	dashboardsPath, dashboardsHandler := dashboardsv1connect.NewDashboardsServiceHandler(
 		dashboardsrpc.NewServer(dashboardsSvc, insightsSvc), handlerOpts)
+	insightSharesSvc := coreinsightshares.NewService(d.pgW)
+	insightSharesPath, insightSharesHandler := insightsharesv1connect.NewInsightSharesServiceHandler(
+		insightsharesrpc.NewServer(insightSharesSvc), handlerOpts)
 	publicDashboardsPath, publicDashboardsHandler := publicdashboardsv1connect.NewSharedDashboardsServiceHandler(
-		publicdashboardsrpc.NewServer(dashboardsSvc, insightsSvc), handlerOpts)
+		publicdashboardsrpc.NewServer(dashboardsSvc, insightSharesSvc, insightsSvc, shareGate), handlerOpts)
 
 	customersPath, customersHandler := customersv1connect.NewCustomersServiceHandler(
 		customers.NewServer(corecustomers.NewService(d.pgW)), handlerOpts)
@@ -275,7 +286,7 @@ func start(ctx context.Context, d *deps) error {
 	sharedDashboardsPath, sharedDashboardsHandler := shareddashboardsv1connect.NewDashboardsServiceHandler(
 		shareddashboardsrpc.NewServer(dashboardsSvc, d.dashboardURL), handlerOpts)
 	insightsPath, insightsHandler := insightsv1connect.NewInsightsServiceHandler(
-		insights.NewServer(insightsSvc, insightsExecutor), handlerOpts)
+		insights.NewServer(insightsSvc, insightsExecutor, d.dashboardURL), handlerOpts)
 	weeksSvc := weeksummary.NewService(insightsExecutor, findingsSvc, goalsSvc, trackingHealthSvc, annotationsSvc)
 	findingsPath, findingsHandler := findingsv1connect.NewFindingsServiceHandler(
 		findingsrpc.NewServer(findingsSvc, weeksSvc), handlerOpts)
@@ -286,8 +297,6 @@ func start(ctx context.Context, d *deps) error {
 		sharedprofilesrpc.NewServer(profilesSvc), handlerOpts)
 
 	// SDK
-	sdkProfilesPath, sdkProfilesHandler := sdkprofilesv1connect.NewProfilesSDKServiceHandler(
-		sdkprofilesrpc.NewServer(d.nats.GetJetStream()), handlerOpts)
 	geoProvider := geo.CloudflareProvider{}
 	uaParser, err := useragent.NewParser()
 	if err != nil {
@@ -328,6 +337,7 @@ func start(ctx context.Context, d *deps) error {
 	handle(alertsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(alertsHandler)))
 	handle(audiencesPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(audiencesHandler)))
 	handle(ideasPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(ideasHandler)))
+	handle(insightSharesPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(insightSharesHandler)))
 	handle(trackingHealthPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(trackingHealthHandler)))
 	handle(customersPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(customersHandler)))
 	handle(mcpGrantsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(mcpGrantsHandler)))
@@ -351,9 +361,14 @@ func start(ctx context.Context, d *deps) error {
 	// SDK only (API key auth). CORS is wildcard with credentials disabled because
 	// customer sites embedding the SDK have arbitrary origins; auth lives entirely
 	// in the x-api-key header, so there are no ambient credentials to protect.
-	handle(sdkProfilesPath, pogrpc.WithSDKCORS(sdkMW.Wrap(sdkProfilesHandler)))
 	handle(eventsPath, pogrpc.WithSDKCORS(sdkMW.Wrap(eventsHandler)))
-	// Without file storage it stays unmounted, and CheckCompatibility says disabled.
+	slog.InfoContext(ctx, "profiles", slog.Bool("enabled", bool(d.profiles.Enabled)))
+	// What a server isn't set up for stays unmounted, and CheckCompatibility says disabled.
+	if d.profiles.Enabled {
+		path, handler := sdkprofilesv1connect.NewProfilesSDKServiceHandler(
+			sdkprofilesrpc.NewServer(d.nats.GetJetStream()), handlerOpts)
+		handle(path, pogrpc.WithSDKCORS(sdkMW.Wrap(handler)))
+	}
 	if d.recordings != nil {
 		path, handler := sdkrecordingsv1connect.NewRecordingsServiceHandler(
 			sdkrecordingsrpc.NewServer(corerecordings.NewChunkPublisher(d.nats.GetJetStream()), recordingsElig, recordingsLimits), handlerOpts)

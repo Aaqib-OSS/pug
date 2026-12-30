@@ -30,6 +30,7 @@ const (
 	viewMap    = dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_MAP
 	viewOften  = dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_HOW_OFTEN
 	viewWeek   = dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_WEEKDAY_HOUR
+	viewRings  = dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_SUNBURST
 	viewNone   = dashboardsv1.DashboardTileViewMode_DASHBOARD_TILE_VIEW_MODE_UNSPECIFIED
 )
 
@@ -66,6 +67,7 @@ func funnelSpec() *insightsv1.InsightQuerySpec {
 		InsightType:      insightsv1.InsightType_INSIGHT_TYPE_FUNNEL.Enum(),
 		Events:           []*insightsv1.EventQuery{eventQuery("page_view"), eventQuery("purchase")},
 		ConversionWindow: durationpb.New(24 * time.Hour),
+		SameProperties:   []string{"order_id"},
 	}.Build()
 }
 
@@ -372,11 +374,13 @@ func TestCheckQueriesNamesTheFirstBrokenRule(t *testing.T) {
 }
 
 // A window change checks the size of every tile's query, the tiles the call
-// leaves out included; a call that keeps the window checks only those it sets.
+// leaves out included; a call that keeps the window checks only those it sets, and
+// not that of a stored tile it gives another chart.
 func TestCheckQueriesChecksEveryTilesSizeOnAWindowChange(t *testing.T) {
 	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	window := commonv1.TimeRange_builder{From: timestamppb.New(from), To: timestamppb.New(from.AddDate(0, 0, 7))}.Build()
-	tiles := []patchTile{{id: "plans", payload: TilePayload{Content: InsightTile{Spec: insightstest.OverMaxSize()}}, label: "tile plans"}}
+	stored := TilePayload{Content: InsightTile{Spec: insightstest.OverMaxSize()}}
+	tiles := []patchTile{{id: "plans", payload: stored, label: "tile plans"}, {id: "views", payload: stored, label: "tile views", viewed: true}}
 
 	if err := checkQueries(tiles, window, insightsv1.Granularity_GRANULARITY_DAY, "UTC", false); err != nil {
 		t.Fatalf("keeping the window: err = %v, want nil", err)
@@ -512,6 +516,7 @@ func TestPlaceNewTiles(t *testing.T) {
 		insight(spec(insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW), viewSankey),
 		insight(spec(insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN), viewOften),
 		insight(spec(insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR), viewWeek),
+		insight(spec(insightsv1.InsightType_INSIGHT_TYPE_TRENDS), viewRings),
 	}
 	if err := placeNewTiles(tiles); err != nil {
 		t.Fatalf("placeNewTiles: %v", err)
@@ -532,6 +537,7 @@ func TestPlaceNewTiles(t *testing.T) {
 		gridPos(0, 203, 72, 32),
 		gridPos(0, 235, 36, 22),
 		gridPos(36, 235, 36, 22),
+		gridPos(0, 257, 36, 26),
 	}
 	for i, tile := range tiles {
 		if !proto.Equal(tile.payload.Position, want[i]) {

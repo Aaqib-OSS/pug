@@ -1,0 +1,169 @@
+package insights
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	chq "github.com/pug-sh/pug/internal/core/clickhouse"
+	"github.com/pug-sh/pug/internal/core/profiles"
+	commonv1 "github.com/pug-sh/pug/internal/gen/proto/common/v1"
+	insightsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1"
+)
+
+// funnelScan is which events e the queries of a funnel read, and whose each of them is.
+type funnelScan struct {
+	key   string          // SQL for the person, or with same_properties for their try, a hash of the person and the values
+	steps []chq.Condition // each step's, in their order
+	where []chq.Condition // the events that fit a step and the request's filters
+	named chq.Condition   // those that belong to a try; no condition without same_properties
+}
+
+func newFunnelScan(req *insightsv1.QueryRequest, projectID string) (funnelScan, error) {
+	spec := req.GetSpec()
+	if len(spec.GetEvents()) == 0 {
+		return funnelScan{}, errors.New("funnel: at least one step required")
+	}
+	filters, err := buildTopLevelFilterCondition(spec.GetFilterGroups(), spec.GetFilterGroupsOperator(), projectID, "e")
+	if err != nil {
+		return funnelScan{}, fmt.Errorf("funnel: %w", err)
+	}
+	scan := funnelScan{key: profiles.IdentityUserKeyExpr()}
+	for i, step := range spec.GetEvents() {
+		cond, err := buildFunnelStepCondition(step, projectID, "e", i)
+		if err != nil {
+			return funnelScan{}, err
+		}
+		scan.steps = append(scan.steps, cond)
+	}
+	scan.where = []chq.Condition{
+		chq.Eq("e.project_id", projectID),
+		chq.Gte("e.occur_time", req.GetTimeRange().GetFrom().AsTime()),
+		chq.Lt("e.occur_time", req.GetTimeRange().GetTo().AsTime()),
+		cookielessExclusionCond(excludeCookielessForPersons(spec), "e"),
+		botExclusionCond(excludeBots(spec), "e"),
+		chq.Or(scan.steps...),
+		filters,
+	}
+	if properties := spec.GetSameProperties(); len(properties) > 0 {
+		named := make([]chq.Condition, len(properties))
+		for i, property := range properties {
+			value := chq.PropertyExprAliased(property, "e")
+			scan.key += ", " + value
+			named[i] = chq.RawCond(value + " != ''")
+		}
+		scan.key = "cityHash64(" + scan.key + ")"
+		scan.named = chq.And(named...)
+	}
+	return scan, nil
+}
+
+// stepSQL returns each step's condition as SQL, and the arguments of all of them in that order.
+func (s funnelScan) stepSQL() (exprs []string, args []any) {
+	for _, step := range s.steps {
+		exprs, args = append(exprs, step.SQL()), append(args, step.Args()...)
+	}
+	return exprs, args
+}
+
+// selectBreakdown adds the i-th breakdown's value to q, which groups by the key: the one that the person's or the try's
+// first step had, the earliest event that fits step 1. What they did before it can have another value, or none.
+func (s funnelScan) selectBreakdown(q *chq.Query, property string, i int) {
+	q.SelectExpr(fmt.Sprintf("argMinIf(%s, e.occur_time, %s) AS breakdown_%d", chq.PropertyExprAliased(property, "e"), s.steps[0].SQL(), i),
+		s.steps[0].Args()...)
+}
+
+// stepMatchExpr is SQL for the first step, counted from 0, that an event fits, or -1. It has each step's condition once,
+// in their order.
+func stepMatchExpr(conds []string) string {
+	var branches strings.Builder
+	for i, cond := range conds {
+		fmt.Fprintf(&branches, "%s, %d, ", cond, i)
+	}
+	return "multiIf(" + branches.String() + "-1)"
+}
+
+// placesPerMilli is how many places a millisecond has (see placesExpr): 64 for the last step an event fits, of which
+// it uses half, 32 for the first, 256 for its id and 32 for the step. Ten years of them, the longest range there is,
+// stay below 2^63.
+const placesPerMilli = 64 * 32 * 256 * 32
+
+// stepsCanShareEvent reports whether one event could fit two of these steps, such as a page view of /pricing in "any
+// page view, then one of /pricing". It says yes if it can't tell.
+func stepsCanShareEvent(steps []*insightsv1.EventQuery) bool {
+	for i, a := range steps {
+		for _, b := range steps[i+1:] {
+			if !excludeEachOther(a.GetEvent(), b.GetEvent()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// excludeEachOther reports whether no event can fit both a and b: they name two kinds, or want two things of a property.
+func excludeEachOther(a, b *commonv1.EventFilter) bool {
+	if a.GetKind() != "" && b.GetKind() != "" && a.GetKind() != b.GetKind() {
+		return true
+	}
+	for _, f := range a.GetFilters() {
+		for _, g := range b.GetFilters() {
+			if chq.NeverBoth(f, g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// funnelLevelExpr is SQL for how many steps a person took within the conversion window. It has each step's condition
+// once, in their order, and they are about the events e.
+//
+// An event stands for one step at most, but windowFunnel takes it for every step it fits, so a single purchase would
+// do for "purchase, then purchase". Its strict_once mode doesn't, but keeps every way through the steps in memory: a
+// few people with 10,000 events are too much for it. So if two steps can share an event, windowFunnel goes by places
+// instead of times.
+func funnelLevelExpr(req *insightsv1.QueryRequest, conds []string) (string, error) {
+	windowSec, err := EffectiveWindowSec(req)
+	if err != nil {
+		return "", err
+	}
+	if !stepsCanShareEvent(req.GetSpec().GetEvents()) {
+		return fmt.Sprintf("windowFunnel(%d)(toDateTime(e.occur_time), %s)", windowSec, strings.Join(conds, ", ")), nil
+	}
+	from := req.GetTimeRange().GetFrom().AsTime()
+	window := req.GetTimeRange().GetTo().AsTime().Sub(from)
+	if limit := req.GetSpec().GetConversionWindow().AsDuration(); limit > 0 {
+		window = min(window, limit)
+	}
+	args := []string{placesExpr(conds, from) + " AS places"}
+	for i := range conds {
+		args = append(args, fmt.Sprintf("arrayMap(p -> p %% 32 = %d, places)", 31-i))
+	}
+	// Half a millisecond more, since the last event may have a later place in its millisecond than the first in its own.
+	return fmt.Sprintf("windowFunnelArray(%d)(%s)",
+		window.Milliseconds()*placesPerMilli+placesPerMilli/2-1, strings.Join(args, ", ")), nil
+}
+
+// placesExpr is SQL for the places of an event e, an array with one for each step that it fits. A place is a number
+// that sorts like the event's time and tells the step. An event's place for a step comes before its places for the
+// steps in front of it, so whoever took a step with an event finds the next one only in a later event.
+//
+// Events of the same millisecond can follow each other. They go by the last step they fit, then by the first, and
+// equal ones by their ids, of which one pair in 256 has the same number and counts as one event. With two steps, or
+// with equal ones, that order misses nobody else. With more steps that partly overlap, no order would do: somebody
+// can miss a step then, but nobody gets one too many.
+func placesExpr(conds []string, from time.Time) string {
+	return fmt.Sprintf(
+		"arrayMap(s -> toUInt64(((((toUnixTimestamp64Milli(e.occur_time) - %d) * 64 + steps[-1]) * 32 + steps[1]) * 256"+
+			" + cityHash64(e.event_id) %% 256) * 32 - s), arrayFilter((s, fits) -> fits, range(1, %d), [%s]) AS steps)",
+		from.UnixMilli(), len(conds)+1, strings.Join(conds, ", "))
+}
+
+// placedEventsExprs is SQL for a person's places in order, as the time and the step (from 0) of each.
+func placedEventsExprs(from time.Time) (times, stepMatches string) {
+	const places = "arraySort(groupArrayArray(places))"
+	return fmt.Sprintf("arrayMap(p -> fromUnixTimestamp64Milli(%d + toInt64(intDiv(p, %d))), %s)", from.UnixMilli(), placesPerMilli, places),
+		fmt.Sprintf("arrayMap(p -> toInt64(31 - p %% 32), %s)", places)
+}

@@ -49,20 +49,18 @@ const (
 
 // InsightsServiceClient is a client for the shared.insights.v1.InsightsService service.
 type InsightsServiceClient interface {
-	// Query runs one insight over the project's events. spec.insight_type chooses it: trends,
-	// segmentation, funnel, retention, user flow (Sankey), top-K, map (a metric per country,
-	// as top_k rows keyed by ISO alpha-2), session stats, usual range, how often, and weekday
-	// and hour.
+	// Query runs one insight over the project's events, by spec.insight_type. A user flow is a
+	// Sankey, and a map has a metric per country, as top_k rows keyed by ISO alpha-2. Link the
+	// numbers you give to chart_url, if set: it opens the same chart in pug.
 	// Map, user flow and top-K take spec.map (it may be empty), spec.user_flow and
 	// spec.top_k, and no events or breakdowns. Session insights (trends, segmentation or
 	// usual range with spec.session.metric, or session stats) take no events either, and only
 	// trends takes breakdowns: SESSION_METRIC_ENTRY and EXIT need exactly one.
 	// Per-granularity range caps apply. Leave max_age out for live numbers: with it, the
-	// answer can come from an earlier run, at computed_at.
-	// A segmentation is one number over all its events, by the first one's aggregation: ask
-	// for each on its own to tell them apart.
-	// Traffic tagged as a bot and crawler_request events are excluded unless
-	// spec.include_bots is true.
+	// answer can be from an earlier run, at computed_at.
+	// A segmentation is one number over all its events, by the first one's aggregation, so
+	// ask for each on its own.
+	// Bot traffic and crawler_request events are excluded unless spec.include_bots is true.
 	// Session stats returns several session metrics at once: set spec.session.metrics to any
 	// but ENTRY and EXIT. Each has its total over time_range and its points per bucket,
 	// leaving out buckets with no session (for totals alone, take a coarse granularity). With
@@ -73,7 +71,7 @@ type InsightsServiceClient interface {
 	// SESSIONS, with GRANULARITY_HOUR and a time_range of at most 25 hours. total is the
 	// count over time_range, usual_total the median of the same count on similar past days,
 	// and points are each hour's lowest and highest on them. With too little history or under
-	// about 500 visitors a day, usual_total and points are absent: nothing can be said then.
+	// about 500 visitors a day, usual_total and points are absent: nothing can be said.
 	// How often spreads the people who did one event over how many times each did it, or with
 	// SUM over what its aggregation_property adds up to for each. Weekday and hour averages
 	// one event's TOTAL or UNIQUE_USERS for each hour of the week; weekday 1 is Monday. Both
@@ -98,11 +96,11 @@ type InsightsServiceClient interface {
 	// retention_day_ranges, values[i] is for the i-th range alone, such as days 1 to 3. With
 	// either, CAME_BACK has values.
 	// values get long: past 30 days or with breakdowns, ask by week or month.
-	// In trends, a series' event_index is its event's index in spec.events. With several
-	// events and a breakdown, every event keeps the values the first one counts most and adds
-	// the rest under "$others", so put first the event whose top values matter: one without
-	// data puts all of them there.
-	// Call get_insights_filter_schema first for the valid event kinds and property keys.
+	// In trends, event_index is the event's index in spec.events. An event without a kind has
+	// a series per kind, or with combine_kinds one for all. With several events and a
+	// breakdown, every event keeps the values the first one counts most and adds the rest
+	// under "$others", so put first the event whose top values matter, not one without data.
+	// Call get_insights_filter_schema first for valid event kinds and property keys.
 	Query(context.Context, *connect.Request[v1.QueryRequest]) (*connect.Response[v1.QueryResponse], error)
 	// SegmentUsers returns a paginated page of the distinct ids of the users who
 	// performed a given set of events (with optional filters) in a time range: the
@@ -149,6 +147,20 @@ type InsightsServiceClient interface {
 	// and with an average or a rate of sessions, each series of a trend has total, the number over
 	// all of time_range. Take it from there: it can't be made from the points, since a median of
 	// medians is no median.
+	//
+	// To split a total by one property and each part by the next, such as revenue by $country
+	// and each country's by $city, set nest_breakdowns on a trend of one event's TOTAL or SUM, or
+	// of session.metric SESSIONS, with the breakdowns in that order. nested_totals then takes the
+	// place of series, over all of time_range: the first row is everything, and every row is
+	// followed by its parts, largest first. Each keeps breakdown_limit parts, and one with
+	// is_others adds up the rest. With three or more breakdowns ask for few, such as 5. By
+	// $channel and then $utmCampaign, split sessions, which have those of their first event.
+	// Don't split purchases by them: an event has those of its own page, and people usually buy on
+	// a later one than they land on. For what a campaign brought in, use retention as above.
+	//
+	// A funnel counts people. To count each try, order or ad request instead, set same_properties
+	// to the property that names it, such as attempt_id: all steps then need the same value of it.
+	// step_events says how many events of each step have none and are left out.
 	//
 	// The filter-schema concept is service-agnostic; both shared.insights and
 	// shared.activity expose the same shape via common.v1.
@@ -230,20 +242,18 @@ func (c *insightsServiceClient) GetPropertyValues(ctx context.Context, req *conn
 
 // InsightsServiceHandler is an implementation of the shared.insights.v1.InsightsService service.
 type InsightsServiceHandler interface {
-	// Query runs one insight over the project's events. spec.insight_type chooses it: trends,
-	// segmentation, funnel, retention, user flow (Sankey), top-K, map (a metric per country,
-	// as top_k rows keyed by ISO alpha-2), session stats, usual range, how often, and weekday
-	// and hour.
+	// Query runs one insight over the project's events, by spec.insight_type. A user flow is a
+	// Sankey, and a map has a metric per country, as top_k rows keyed by ISO alpha-2. Link the
+	// numbers you give to chart_url, if set: it opens the same chart in pug.
 	// Map, user flow and top-K take spec.map (it may be empty), spec.user_flow and
 	// spec.top_k, and no events or breakdowns. Session insights (trends, segmentation or
 	// usual range with spec.session.metric, or session stats) take no events either, and only
 	// trends takes breakdowns: SESSION_METRIC_ENTRY and EXIT need exactly one.
 	// Per-granularity range caps apply. Leave max_age out for live numbers: with it, the
-	// answer can come from an earlier run, at computed_at.
-	// A segmentation is one number over all its events, by the first one's aggregation: ask
-	// for each on its own to tell them apart.
-	// Traffic tagged as a bot and crawler_request events are excluded unless
-	// spec.include_bots is true.
+	// answer can be from an earlier run, at computed_at.
+	// A segmentation is one number over all its events, by the first one's aggregation, so
+	// ask for each on its own.
+	// Bot traffic and crawler_request events are excluded unless spec.include_bots is true.
 	// Session stats returns several session metrics at once: set spec.session.metrics to any
 	// but ENTRY and EXIT. Each has its total over time_range and its points per bucket,
 	// leaving out buckets with no session (for totals alone, take a coarse granularity). With
@@ -254,7 +264,7 @@ type InsightsServiceHandler interface {
 	// SESSIONS, with GRANULARITY_HOUR and a time_range of at most 25 hours. total is the
 	// count over time_range, usual_total the median of the same count on similar past days,
 	// and points are each hour's lowest and highest on them. With too little history or under
-	// about 500 visitors a day, usual_total and points are absent: nothing can be said then.
+	// about 500 visitors a day, usual_total and points are absent: nothing can be said.
 	// How often spreads the people who did one event over how many times each did it, or with
 	// SUM over what its aggregation_property adds up to for each. Weekday and hour averages
 	// one event's TOTAL or UNIQUE_USERS for each hour of the week; weekday 1 is Monday. Both
@@ -279,11 +289,11 @@ type InsightsServiceHandler interface {
 	// retention_day_ranges, values[i] is for the i-th range alone, such as days 1 to 3. With
 	// either, CAME_BACK has values.
 	// values get long: past 30 days or with breakdowns, ask by week or month.
-	// In trends, a series' event_index is its event's index in spec.events. With several
-	// events and a breakdown, every event keeps the values the first one counts most and adds
-	// the rest under "$others", so put first the event whose top values matter: one without
-	// data puts all of them there.
-	// Call get_insights_filter_schema first for the valid event kinds and property keys.
+	// In trends, event_index is the event's index in spec.events. An event without a kind has
+	// a series per kind, or with combine_kinds one for all. With several events and a
+	// breakdown, every event keeps the values the first one counts most and adds the rest
+	// under "$others", so put first the event whose top values matter, not one without data.
+	// Call get_insights_filter_schema first for valid event kinds and property keys.
 	Query(context.Context, *connect.Request[v1.QueryRequest]) (*connect.Response[v1.QueryResponse], error)
 	// SegmentUsers returns a paginated page of the distinct ids of the users who
 	// performed a given set of events (with optional filters) in a time range: the
@@ -330,6 +340,20 @@ type InsightsServiceHandler interface {
 	// and with an average or a rate of sessions, each series of a trend has total, the number over
 	// all of time_range. Take it from there: it can't be made from the points, since a median of
 	// medians is no median.
+	//
+	// To split a total by one property and each part by the next, such as revenue by $country
+	// and each country's by $city, set nest_breakdowns on a trend of one event's TOTAL or SUM, or
+	// of session.metric SESSIONS, with the breakdowns in that order. nested_totals then takes the
+	// place of series, over all of time_range: the first row is everything, and every row is
+	// followed by its parts, largest first. Each keeps breakdown_limit parts, and one with
+	// is_others adds up the rest. With three or more breakdowns ask for few, such as 5. By
+	// $channel and then $utmCampaign, split sessions, which have those of their first event.
+	// Don't split purchases by them: an event has those of its own page, and people usually buy on
+	// a later one than they land on. For what a campaign brought in, use retention as above.
+	//
+	// A funnel counts people. To count each try, order or ad request instead, set same_properties
+	// to the property that names it, such as attempt_id: all steps then need the same value of it.
+	// step_events says how many events of each step have none and are left out.
 	//
 	// The filter-schema concept is service-agnostic; both shared.insights and
 	// shared.activity expose the same shape via common.v1.

@@ -8,14 +8,95 @@ import (
 	"slices"
 	"time"
 
-	"github.com/pug-sh/pug/internal/deps/telemetry"
 	insightsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1"
 	"github.com/pug-sh/pug/internal/slogx"
 )
 
+// funnel answers a funnel: how many people or tries took each step, with include_step_timing also how long they took,
+// and with same_properties how many events belong to no try.
+func (e *Executor) funnel(ctx context.Context, projectID string, req *insightsv1.QueryRequest) (*insightsv1.FunnelResult, error) {
+	invalid := func(err error) error {
+		slog.WarnContext(ctx, "failed to build funnel query", slogx.Error(err), slog.String("project_id", projectID))
+		return &InvalidQueryError{Message: err.Error(), err: err}
+	}
+	countsQ, err := BuildFunnelCountsQuery(req, projectID)
+	if err != nil {
+		return nil, invalid(err)
+	}
+	var timingQ FunnelTimingQuery
+	timed, split := req.GetSpec().GetIncludeStepTiming(), countsQ.NumBreakdowns() > 0
+	if timed {
+		if timingQ, err = BuildFunnelTimingQuery(req, projectID); err != nil {
+			return nil, invalid(err)
+		}
+	}
+
+	var counts, times []FunnelRow
+	var stepEvents []*insightsv1.FunnelStepEvents
+	eg, egCtx := e.group(ctx)
+	eg.Go(func() (err error) {
+		one, end := e.asOneQuery()
+		defer end()
+		one, endTurn := one.inOneTurn()
+		defer endTurn()
+		if counts, err = one.QueryFunnel(egCtx, projectID, countsQ); err != nil || !timed || !split {
+			return err
+		}
+		// Only the counts say which values of the breakdowns the chart shows.
+		shown := map[string]bool{}
+		for _, row := range counts {
+			shown[breakdownKey(row.Breakdowns)] = true
+		}
+		// The rest has no times, and a value called "$others" is part of it.
+		delete(shown, breakdownKey(slices.Repeat([]string{othersBucket}, countsQ.NumBreakdowns())))
+		times, err = one.QueryFunnelTiming(egCtx, projectID, timingQ, shown)
+		return err
+	})
+	if timed && !split {
+		eg.Go(func() (err error) {
+			if egCtx.Err() != nil {
+				return egCtx.Err() // one at a time, the counts can have failed already
+			}
+			// The counts can still be waiting for their turn while this computes.
+			one, end := e.asOneQuery()
+			defer end()
+			times, err = one.QueryFunnelTiming(egCtx, projectID, timingQ, nil)
+			return err
+		})
+	}
+	byTry := len(req.GetSpec().GetSameProperties()) > 0
+	if byTry {
+		eg.Go(func() (err error) {
+			if egCtx.Err() != nil {
+				return egCtx.Err()
+			}
+			stepEvents, err = e.stepEvents(egCtx, projectID, req)
+			return err
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, queryFailed(err)
+	}
+
+	rows := MergeFunnelCountsAndTiming(counts, times)
+	if byTry {
+		scaleToAll(rows)
+	}
+	series, err := GroupFunnelSeries(ctx, rows, countsQ.Properties())
+	if err != nil {
+		return nil, queryFailed(err)
+	}
+	return insightsv1.FunnelResult_builder{
+		Series:         series,
+		SameProperties: req.GetSpec().GetSameProperties(),
+		StepEvents:     stepEvents,
+	}.Build(), nil
+}
+
 // FunnelUserEvents holds per-user event data from the array-based funnel query.
-// Times and StepMatches are parallel arrays sorted by occur_time ASC.
-// StepMatches[i] is the step index (0-based) that event i matches via multiIf tagging.
+// Times and StepMatches are parallel arrays in the order of the events.
+// StepMatches[i] is the step index (0-based) that the event at Times[i] matches. An event
+// that matches several steps is there once for each, the last step first.
 // Breakdowns holds the per-dimension breakdown values for this user (empty when no breakdown).
 type FunnelUserEvents struct {
 	UserKey     string
@@ -24,150 +105,139 @@ type FunnelUserEvents struct {
 	Breakdowns  []string
 }
 
-// ComputeFunnelTiming does greedy sequential step matching per user and aggregates per-step
+// funnelTiming does greedy sequential step matching per user and aggregates per-step
 // counts plus conversion-time statistics (average, median, p95, and an 8-bucket distribution),
-// grouped by breakdown combination.
+// grouped by breakdown combination. It takes one user after another and keeps only the times
+// between their steps, since everybody's events together can be more than a server's memory.
 //
 // For each user, it walks events in time order and greedily matches: the first event
 // with step_match == current_step advances the funnel. The conversion window (in seconds)
-// is enforced from step 0's timestamp — if a later step exceeds the window, the user's
+// is enforced from step 0's timestamp: if a later step exceeds the window, the user's
 // funnel is truncated there. A windowSec of 0 means no window constraint; negative
 // values are rejected as invalid.
 //
-// projectID is included in log records and attached to the span via telemetry.RecordError
-// for operability. Pass an empty string only from non-RPC paths (unit tests, scripts) — an
-// empty value will appear as project_id="" on production spans.
+// Someone who starts several times is timed by the first try that gets as far as any of
+// theirs, since the counts have them at the furthest step (firstBestTry).
 //
 // Users with no breakdowns (empty Breakdowns slice) are all grouped together,
 // producing a single series.
-func ComputeFunnelTiming(ctx context.Context, projectID string, users []FunnelUserEvents, kinds []string, windowSec int64, numBreakdowns int) ([]FunnelRow, error) {
-	numSteps := len(kinds)
-	if numSteps == 0 {
-		err := errors.New("kinds must not be empty")
-		slog.ErrorContext(ctx, "ComputeFunnelTiming: invalid input", slogx.Error(err),
-			slog.String("project_id", projectID))
-		telemetry.RecordError(ctx, err)
-		return nil, err
+type funnelTiming struct {
+	kinds         []string
+	window        time.Duration
+	numBreakdowns int
+
+	orderedKeys     []string
+	breakdownsByKey map[string][]string
+	accsByKey       map[string][]stepAcc
+}
+
+type stepAcc struct {
+	count int64
+	total float64         // nanoseconds: an int64 time.Duration sum wraps past ~292 years across converters
+	times []time.Duration // per-user delta-from-previous-step durations; appended only when s>0 and the user converted to step s.
+}
+
+func newFunnelTiming(kinds []string, windowSec int64, numBreakdowns int) (*funnelTiming, error) {
+	if len(kinds) == 0 {
+		return nil, errors.New("kinds must not be empty")
 	}
 	if windowSec < 0 {
-		err := fmt.Errorf("windowSec must be >= 0, got %d", windowSec)
-		slog.ErrorContext(ctx, "ComputeFunnelTiming: invalid input", slogx.Error(err),
-			slog.String("project_id", projectID))
-		telemetry.RecordError(ctx, err)
-		return nil, err
+		return nil, fmt.Errorf("windowSec must be >= 0, got %d", windowSec)
+	}
+	return &funnelTiming{
+		kinds:           kinds,
+		window:          time.Duration(windowSec) * time.Second,
+		numBreakdowns:   numBreakdowns,
+		breakdownsByKey: map[string][]string{},
+		accsByKey:       map[string][]stepAcc{},
+	}, nil
+}
+
+// add takes in a user's step times, and keeps nothing else of u but its breakdown values.
+func (f *funnelTiming) add(u FunnelUserEvents) error {
+	if len(u.Breakdowns) != f.numBreakdowns {
+		return fmt.Errorf("user %s: has %d breakdowns but expected %d",
+			u.UserKey, len(u.Breakdowns), f.numBreakdowns)
+	}
+	if len(u.Times) != len(u.StepMatches) {
+		return fmt.Errorf("user %s: mismatched array lengths (times=%d, step_matches=%d)",
+			u.UserKey, len(u.Times), len(u.StepMatches))
 	}
 
-	type stepAcc struct {
-		count int64
-		total float64         // nanoseconds: an int64 time.Duration sum wraps past ~292 years across converters
-		times []time.Duration // per-user delta-from-previous-step durations; appended only when s>0 and the user converted to step s.
+	numSteps := len(f.kinds)
+	stepTimes := make([]time.Time, numSteps)
+	matched := 0
+	var notBefore time.Time
+	if f.window > 0 {
+		notBefore = firstBestTry(u, numSteps, f.window)
 	}
 
-	// Validate uniform breakdown length across all users.
-	expectedBDs := numBreakdowns
-	for _, u := range users {
-		if len(u.Breakdowns) != expectedBDs {
-			err := fmt.Errorf("user %s: has %d breakdowns but expected %d",
-				u.UserKey, len(u.Breakdowns), expectedBDs)
-			slog.ErrorContext(ctx, "ComputeFunnelTiming: breakdown length mismatch", slogx.Error(err),
-				slog.String("project_id", projectID), slog.String("user_key", u.UserKey))
-			telemetry.RecordError(ctx, err)
-			return nil, err
+	for j := range u.Times {
+		if matched >= numSteps {
+			break
 		}
-	}
-
-	var orderedKeys []string
-	breakdownsByKey := map[string][]string{}
-	accsByKey := map[string][]stepAcc{}
-
-	windowDur := time.Duration(windowSec) * time.Second
-
-	for _, u := range users {
-		if len(u.Times) != len(u.StepMatches) {
-			err := fmt.Errorf("user %s: mismatched array lengths (times=%d, step_matches=%d)",
-				u.UserKey, len(u.Times), len(u.StepMatches))
-			slog.ErrorContext(ctx, "ComputeFunnelTiming: array length mismatch", slogx.Error(err),
-				slog.String("project_id", projectID), slog.String("user_key", u.UserKey))
-			telemetry.RecordError(ctx, err)
-			return nil, err
+		t := u.Times[j]
+		if u.StepMatches[j] != int64(matched) || t.Before(notBefore) {
+			continue
 		}
 
-		key := breakdownKey(u.Breakdowns)
-		if _, ok := accsByKey[key]; !ok {
-			orderedKeys = append(orderedKeys, key)
-			// Defensive clone: u.Breakdowns is held in the result rows, so a later caller
-			// mutating it would otherwise corrupt the map values.
-			breakdownsByKey[key] = slices.Clone(u.Breakdowns)
-			accsByKey[key] = make([]stepAcc, numSteps)
-		}
-		accs := accsByKey[key]
-
-		stepTimes := make([]time.Time, numSteps)
-		matched := 0
-
-		for j := range u.Times {
-			if matched >= numSteps {
+		// Enforce conversion window from step 0.
+		if matched > 0 && f.window > 0 {
+			if t.Sub(stepTimes[0]) > f.window {
 				break
 			}
-			if u.StepMatches[j] != int64(matched) {
-				continue
-			}
-			t := u.Times[j]
-
-			// Enforce conversion window from step 0.
-			if matched > 0 && windowDur > 0 {
-				if t.Sub(stepTimes[0]) > windowDur {
-					break
-				}
-			}
-
-			stepTimes[matched] = t
-			matched++
 		}
 
-		for s := range matched {
-			accs[s].count++
-			if s > 0 {
-				delta := stepTimes[s].Sub(stepTimes[s-1])
-				if delta < 0 {
-					// Defense against upstream regressions that drop the SQL-side arraySort.
-					// time.Time.Sub on a sorted-ascending slice cannot produce negative deltas.
-					err := fmt.Errorf("user %s: negative delta at step %d (events not sorted)", u.UserKey, s)
-					slog.ErrorContext(ctx, "ComputeFunnelTiming: negative delta", slogx.Error(err),
-						slog.String("project_id", projectID), slog.String("user_key", u.UserKey), slog.Int("step", s))
-					telemetry.RecordError(ctx, err)
-					return nil, err
-				}
-				accs[s].total += float64(delta)
-				accs[s].times = append(accs[s].times, delta)
-			}
-		}
+		stepTimes[matched] = t
+		matched++
 	}
 
-	// Seed zero-count rows if no users produced any keys — ensures the timing path
+	accs := f.accs(u.Breakdowns)
+	for s := range matched {
+		accs[s].count++
+		if s > 0 {
+			delta := stepTimes[s].Sub(stepTimes[s-1])
+			if delta < 0 {
+				// Defense against upstream regressions that drop the SQL-side arraySort.
+				// time.Time.Sub on a sorted-ascending slice cannot produce negative deltas.
+				return fmt.Errorf("user %s: negative delta at step %d (events not sorted)", u.UserKey, s)
+			}
+			accs[s].total += float64(delta)
+			accs[s].times = append(accs[s].times, delta)
+		}
+	}
+	return nil
+}
+
+// accs returns the steps' totals over the users with these breakdown values.
+func (f *funnelTiming) accs(breakdowns []string) []stepAcc {
+	key := breakdownKey(breakdowns)
+	if _, ok := f.accsByKey[key]; !ok {
+		f.orderedKeys = append(f.orderedKeys, key)
+		// Defensive clone: the breakdowns are held in the result rows, so a later caller
+		// mutating them would otherwise corrupt the map values.
+		f.breakdownsByKey[key] = slices.Clone(breakdowns)
+		f.accsByKey[key] = make([]stepAcc, len(f.kinds))
+	}
+	return f.accsByKey[key]
+}
+
+// rows returns a row per step for each breakdown combination.
+func (f *funnelTiming) rows() []FunnelRow {
+	// Seed zero-count rows if no users produced any keys. This ensures that the timing path
 	// returns one row per step (like windowFunnel's countIf=0 rows).
-	// Checked after the loop so users with all-empty breakdown values correctly produce
-	// a real key during the loop, avoiding a spurious duplicate entry for the empty-breakdown key.
-	if len(orderedKeys) == 0 {
-		slog.InfoContext(ctx, "funnel timing: no matching users, returning zero-count rows",
-			slog.String("project_id", projectID),
-			slog.Int("steps", numSteps),
-			slog.Int("users", len(users)))
-		emptyBDs := make([]string, expectedBDs)
-		key := breakdownKey(emptyBDs)
-		orderedKeys = append(orderedKeys, key)
-		breakdownsByKey[key] = emptyBDs
-		accsByKey[key] = make([]stepAcc, numSteps)
+	if len(f.orderedKeys) == 0 {
+		f.accs(make([]string, f.numBreakdowns))
 	}
 
 	var rows []FunnelRow
-	for _, key := range orderedKeys {
-		accs := accsByKey[key]
-		bds := breakdownsByKey[key]
-		for i := range numSteps {
+	for _, key := range f.orderedKeys {
+		accs := f.accsByKey[key]
+		bds := f.breakdownsByKey[key]
+		for i := range f.kinds {
 			row := FunnelRow{
 				StepIndex:  int64(i),
-				EventKind:  kinds[i],
+				EventKind:  f.kinds[i],
 				Breakdowns: bds,
 				Value:      float64(accs[i].count),
 			}
@@ -184,17 +254,44 @@ func ComputeFunnelTiming(ctx context.Context, projectID string, users []FunnelUs
 					timing.Median, _ = medianSorted(accs[i].times)
 					timing.P95, _ = percentileSorted(accs[i].times, 0.95)
 					timing.Distribution = distributionCountsSorted(accs[i].times)
+					timing.SampleSeconds = funnelSampleSeconds(accs[i].times)
 				}
 				row.Timing = timing
 			}
 			rows = append(rows, row)
 		}
 	}
-	return rows, nil
+	return rows
+}
+
+// firstBestTry returns the earliest time at which a try can start and still get as far within the window as any of the
+// person's tries does. That is a window before one of them first took the furthest step: an earlier start was over by
+// then, and the first one since has seen every event that the later ones have.
+func firstBestTry(u FunnelUserEvents, numSteps int, window time.Duration) time.Time {
+	starts := make([]time.Time, numSteps) // by step, when the latest try that took it had started
+	furthest := int64(-1)
+	var reached time.Time
+	for i, t := range u.Times {
+		step := u.StepMatches[i]
+		switch {
+		case step < 0 || step >= int64(numSteps):
+			continue
+		case step == 0:
+			starts[0] = t
+		case starts[step-1].IsZero() || t.Sub(starts[step-1]) > window:
+			continue
+		default:
+			starts[step] = starts[step-1]
+		}
+		if step > furthest {
+			furthest, reached = step, t
+		}
+	}
+	return reached.Add(-window)
 }
 
 // MergeFunnelCountsAndTiming combines step counts from a windowFunnel query with
-// timing statistics from ComputeFunnelTiming. Counts (Value) come from countRows
+// timing statistics from QueryFunnelTiming. Counts (Value) come from countRows
 // (accurate, from all users). Timing comes from timingRows (computed from the
 // pre-filtered set of users who actually progressed).
 //
@@ -226,7 +323,7 @@ func MergeFunnelCountsAndTiming(countRows, timingRows []FunnelRow) []FunnelRow {
 // EffectiveWindowSec returns the conversion window in seconds for funnel queries.
 // If the request specifies a positive Duration, it is used directly.
 // Otherwise (absent, zero, or negative), defaults to the full time range duration.
-// Returns an error if no usable conversion_window is set and the time range is empty or inverted —
+// Returns an error if no usable conversion_window is set and the time range is empty or inverted:
 // this surfaces what would otherwise silently degrade to "no window constraint".
 func EffectiveWindowSec(req *insightsv1.QueryRequest) (int64, error) {
 	if d := req.GetSpec().GetConversionWindow().AsDuration(); d > 0 {

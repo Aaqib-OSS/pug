@@ -62,7 +62,10 @@ func TestQuestionIsEverythingButTheAgeAndTheMinute(t *testing.T) {
 		"window": func(r *insightsv1.QueryRequest) {
 			r.SetTimeRange(timeRange(time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), now))
 		},
-		"spec": func(r *insightsv1.QueryRequest) { r.GetSpec().SetIncludeBots(true) },
+		"spec":          func(r *insightsv1.QueryRequest) { r.GetSpec().SetIncludeBots(true) },
+		"combine_kinds": func(r *insightsv1.QueryRequest) { r.GetSpec().GetEvents()[0].SetCombineKinds(true) },
+		"nesting":       func(r *insightsv1.QueryRequest) { r.GetSpec().SetNestBreakdowns(true) },
+		"try":           func(r *insightsv1.QueryRequest) { r.GetSpec().SetSameProperties([]string{"attempt_id"}) },
 	} {
 		other := trends("view")
 		change(other)

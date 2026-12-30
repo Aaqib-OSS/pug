@@ -39,6 +39,26 @@ func OverMaxSize() *insightsv1.InsightQuerySpec {
 	}.Build()
 }
 
+// OfSize is OverMaxSize cut down to exactly n bytes, with two breakdowns, so that it can be a sunburst.
+func OfSize(n int) *insightsv1.InsightQuerySpec {
+	spec := OverMaxSize()
+	spec.SetBreakdowns([]*insightsv1.Breakdown{
+		insightsv1.Breakdown_builder{Property: proto.String("$country")}.Build(),
+		insightsv1.Breakdown_builder{Property: proto.String("$city")}.Build(),
+	})
+	filter := spec.GetEvents()[0].GetEvent().GetFilters()[0]
+	values, over := filter.GetValues(), proto.Size(spec)-n
+	for i := range values {
+		cut := over / len(values)
+		if i < over%len(values) {
+			cut++
+		}
+		values[i] = values[i][cut:]
+	}
+	filter.SetValues(values)
+	return spec
+}
+
 // ErrOverMemory is what ClickHouse says of a query that needs more memory than it may use.
 var ErrOverMemory error = &clickhouse.Exception{Code: 241, Message: "Query memory limit exceeded: would use 4.01 GiB, maximum: 4.00 GiB."}
 
@@ -55,6 +75,20 @@ type OverMemory struct{ driver.Conn }
 func (OverMemory) Query(context.Context, string, ...any) (driver.Rows, error) {
 	return nil, ErrOverMemory
 }
+
+// Empty is a ClickHouse without events: every query finds no rows.
+type Empty struct{ driver.Conn }
+
+func (Empty) Query(context.Context, string, ...any) (driver.Rows, error) {
+	return NoRows{}, nil
+}
+
+// NoRows is what a query that finds nothing returns.
+type NoRows struct{ driver.Rows }
+
+func (NoRows) Next() bool   { return false }
+func (NoRows) Err() error   { return nil }
+func (NoRows) Close() error { return nil }
 
 // NoRedis is a client of a Redis that isn't there, which costs an answer only its cache.
 func NoRedis() *redis.Client {

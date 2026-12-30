@@ -2,8 +2,9 @@ package seed
 
 import (
 	"fmt"
-	"iter"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,62 +169,82 @@ func TestDemoDashboardTileLayout(t *testing.T) {
 	}
 }
 
+// TestDemoTilesTakeChannelsFromTheLandingPage fails a tile that shows something else on many
+// websites than on the demo. There only the page that somebody landed on has the channel, the
+// referrer and the campaign that brought them, while every web event of the demo keeps them. So a
+// tile splits sessions by them, which have those of their first event, or a funnel or a retention
+// that starts with any page view, since both go by somebody's first one. A tile filters nothing but
+// page views by them.
+func TestDemoTilesTakeChannelsFromTheLandingPage(t *testing.T) {
+	ofLanding := func(property string) bool {
+		return property == "$channel" || strings.HasPrefix(property, "$referrer") || strings.HasPrefix(property, "$utm")
+	}
+	for _, d := range demoDashboards() {
+		for _, tile := range d.tiles {
+			content, ok := tile.Payload.Content.(coredashboards.InsightTile)
+			if !ok {
+				continue
+			}
+			spec := content.Spec
+			name := d.displayName + " / " + tile.Payload.DisplayName
+
+			fromAnyPage := false
+			if is := spec.GetInsightType(); is == itFunnel || is == itRetention {
+				first := spec.GetEvents()[0].GetEvent()
+				fromAnyPage = first.GetKind() == "page_view" && len(first.GetFilters()) == 0
+			}
+			for _, b := range spec.GetBreakdowns() {
+				if p := b.GetProperty(); ofLanding(p) && !spec.HasSession() && !fromAnyPage {
+					t.Errorf("%s: splits by %s neither sessions nor a funnel or retention from any page view", name, p)
+				}
+			}
+			if p := spec.GetTopK().GetProperty(); ofLanding(p) {
+				t.Errorf("%s: ranks events by %s", name, p)
+			}
+
+			events := []*commonv1.EventFilter{spec.GetSession().GetScope(), spec.GetTopK().GetScope(), spec.GetMap().GetScope(), spec.GetUserFlow().GetScope()}
+			for _, q := range spec.GetEvents() {
+				events = append(events, q.GetEvent())
+			}
+			check := func(kind string, filters []*commonv1.PropertyFilter) {
+				for _, f := range filters {
+					if ofLanding(f.GetProperty()) {
+						t.Errorf("%s: filters %s by %s, not page views", name, kind, f.GetProperty())
+					}
+				}
+			}
+			for _, e := range events {
+				if e == nil || e.GetKind() == "page_view" {
+					continue
+				}
+				check(e.GetKind(), e.GetFilters())
+				for _, g := range spec.GetFilterGroups() {
+					check(e.GetKind(), g.GetFilters())
+				}
+			}
+		}
+	}
+}
+
+// TestDemoDayRangesCoverWholeSpans fails a column of the first 7 days that ends with day 7: both ends
+// of a range count, so those are the days 0 to 6. The app's own columns are the first 7, 30 and 90.
+func TestDemoDayRangesCoverWholeSpans(t *testing.T) {
+	for _, d := range demoDashboards() {
+		for _, tile := range d.tiles {
+			content, _ := tile.Payload.Content.(coredashboards.InsightTile)
+			for _, r := range content.Spec.GetRetentionDayRanges() {
+				days := r.GetLastDay() - r.GetFirstDay() + 1
+				if r.GetFirstDay() == 0 && !slices.Contains([]int32{1, 7, 30, 90}, days) {
+					t.Errorf("%s / %s: days 0 to %d are %d days", d.displayName, tile.Payload.DisplayName, r.GetLastDay(), days)
+				}
+			}
+		}
+	}
+}
+
 // TestDemoTilesReadGeneratedData fails a tile whose event, property or filter
 // value the demo never has, which would render empty there.
 func TestDemoTilesReadGeneratedData(t *testing.T) {
-	t.Run("from the live generator", func(t *testing.T) {
-		checkTiles(t, func(add func(chseed.LiveEvent)) {
-			g := chseed.NewLiveGenerator()
-			start := time.Now().AddDate(0, 0, -60)
-			for i := range 80_000 {
-				now := start.Add(time.Duration(i) * time.Minute)
-				sess := g.LiveSession(now)
-				if i%20 == 0 {
-					sess = append(sess, g.LiveBotSession(now)...)
-				}
-				for _, e := range sess {
-					add(e)
-				}
-			}
-		}, func(yield func(map[string]any) bool) {
-			for i := range chseed.DistinctIDPool {
-				if props, _ := DemoProfileProperties(i); !yield(props) {
-					return
-				}
-			}
-		})
-	})
-
-	t.Run("from the script", func(t *testing.T) {
-		start := chseed.HistoryStart(time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC), 1)
-		s := &chseed.Script{ProjectID: "proj", Start: start.AddDate(0, 0, -90), Size: 0.05}
-		var profiles []chseed.LiveProfile
-		stream, err := s.From(start)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkTiles(t, func(add func(chseed.LiveEvent)) {
-			for day := 1; day <= 30; day++ {
-				part := stream.Until(start.AddDate(0, 0, day))
-				profiles = append(profiles, part.Profiles...)
-				for _, e := range part.Events {
-					add(e)
-				}
-			}
-		}, func(yield func(map[string]any) bool) {
-			for _, p := range profiles {
-				if !yield(p.Properties) {
-					return
-				}
-			}
-		})
-	})
-}
-
-// checkTiles holds the demo's tiles to the events that play adds and to the
-// properties of the demo's profiles, which it reads once play is over.
-func checkTiles(t *testing.T, play func(add func(chseed.LiveEvent)), profiles iter.Seq[map[string]any]) {
-	t.Helper()
 	type seen map[string]map[string]map[string]bool // kind, property, values
 	auto, custom := seen{}, seen{}
 	add := func(s seen, kind string, props map[string]any) {
@@ -237,10 +258,21 @@ func checkTiles(t *testing.T, play func(add func(chseed.LiveEvent)), profiles it
 			s[kind][p][fmt.Sprint(v)] = true
 		}
 	}
-	play(func(e chseed.LiveEvent) {
-		add(auto, e.Kind, e.AutoProperties)
-		add(custom, e.Kind, e.CustomProperties)
-	})
+	start := chseed.HistoryStart(time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC), 1)
+	s := &chseed.Script{ProjectID: "proj", Start: start.AddDate(0, 0, -90), Size: 0.05}
+	stream, err := s.From(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profiles []chseed.LiveProfile
+	for day := 1; day <= 30; day++ {
+		part := stream.Until(start.AddDate(0, 0, day))
+		profiles = append(profiles, part.Profiles...)
+		for _, e := range part.Events {
+			add(auto, e.Kind, e.AutoProperties)
+			add(custom, e.Kind, e.CustomProperties)
+		}
+	}
 
 	has := func(kinds []string, src commonv1.PropertySource, prop, value string) bool {
 		sources := []seen{auto, custom}
@@ -262,8 +294,8 @@ func checkTiles(t *testing.T, play func(add func(chseed.LiveEvent)), profiles it
 		return false
 	}
 	profileHas := func(f *commonv1.PropertyFilter) bool {
-		for props := range profiles {
-			v, ok := props[f.GetProperty()]
+		for _, p := range profiles {
+			v, ok := p.Properties[f.GetProperty()]
 			if !ok {
 				continue
 			}
@@ -315,7 +347,7 @@ func checkTiles(t *testing.T, play func(add func(chseed.LiveEvent)), profiles it
 				kinds = append(kinds, q.GetEvent().GetKind())
 			}
 			var scopes []*commonv1.EventFilter
-			for _, sc := range []*commonv1.EventFilter{spec.GetTopK().GetScope(), spec.GetMap().GetScope(), spec.GetUserFlow().GetScope()} {
+			for _, sc := range []*commonv1.EventFilter{spec.GetSession().GetScope(), spec.GetTopK().GetScope(), spec.GetMap().GetScope(), spec.GetUserFlow().GetScope()} {
 				if sc != nil {
 					scopes = append(scopes, sc)
 					kinds = append(kinds, sc.GetKind())

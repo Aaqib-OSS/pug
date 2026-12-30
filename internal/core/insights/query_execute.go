@@ -55,6 +55,14 @@ func ExecuteQuery(
 
 	switch req.GetSpec().GetInsightType() {
 	case insightsv1.InsightType_INSIGHT_TYPE_TRENDS:
+		if req.GetSpec().GetNestBreakdowns() {
+			result, err := executor.nestedTotals(ctx, projectID, req)
+			if err != nil {
+				return nil, err
+			}
+			resp.SetTrends(result)
+			break
+		}
 		q, usedRollup, err := trendsQueryForExecution(req, projectID, now, executor.rollup)
 		if err != nil {
 			return nil, buildQueryError(ctx, projectID, "trends", usedRollup, err)
@@ -91,85 +99,11 @@ func ExecuteQuery(
 		resp.SetSegmentation(insightsv1.SegmentationResult_builder{Total: proto.Float64(value)}.Build())
 
 	case insightsv1.InsightType_INSIGHT_TYPE_FUNNEL:
-		var funnelRows []FunnelRow
-		var funnelProperties []string
-		var funnelBreakdownLimit int
-		if req.GetSpec().GetIncludeStepTiming() {
-			// Run windowFunnel counts and per-user timing in parallel:
-			// counts are fast (single-pass windowFunnel), timing is heavier
-			// (pre-filtered groupArray). Merging takes counts from windowFunnel
-			// and timing stats from ComputeFunnelTiming.
-			countsQ, err := BuildFunnelCountsQuery(req, projectID)
-			if err != nil {
-				slog.WarnContext(ctx, "failed to build funnel counts query", slogx.Error(err),
-					slog.String("project_id", projectID))
-				return nil, &InvalidQueryError{Message: err.Error(), err: err}
-			}
-			timingQ, err := BuildFunnelTimingQuery(req, projectID)
-			if err != nil {
-				slog.WarnContext(ctx, "failed to build funnel timing query", slogx.Error(err),
-					slog.String("project_id", projectID))
-				return nil, &InvalidQueryError{Message: err.Error(), err: err}
-			}
-
-			var countRows []FunnelRow
-			var timingRows []FunnelRow
-			eg, egCtx := executor.group(ctx)
-
-			eg.Go(func() error {
-				rows, err := executor.QueryFunnel(egCtx, projectID, countsQ)
-				if err != nil {
-					return err
-				}
-				countRows = rows
-				return nil
-			})
-
-			eg.Go(func() error {
-				if egCtx.Err() != nil {
-					return egCtx.Err() // one at a time, the counts can have failed already
-				}
-				// The counts can still be waiting for their turn while this computes.
-				timed, end := executor.asOneQuery()
-				defer end()
-				users, err := timed.QueryFunnelUserEvents(egCtx, projectID, timingQ)
-				if err != nil {
-					return err
-				}
-				rows, err := ComputeFunnelTiming(egCtx, projectID, users, timingQ.Kinds(), timingQ.WindowSec(), timingQ.NumBreakdowns())
-				if err != nil {
-					return err
-				}
-				timingRows = rows
-				return nil
-			})
-
-			if err := eg.Wait(); err != nil {
-				return nil, queryFailed(err)
-			}
-
-			funnelRows = MergeFunnelCountsAndTiming(countRows, timingRows)
-			funnelProperties = countsQ.Properties()
-			funnelBreakdownLimit = countsQ.BreakdownLimit()
-		} else {
-			q, err := BuildFunnelCountsQuery(req, projectID)
-			if err != nil {
-				slog.WarnContext(ctx, "failed to build funnel query", slogx.Error(err),
-					slog.String("project_id", projectID))
-				return nil, &InvalidQueryError{Message: err.Error(), err: err}
-			}
-			funnelRows, err = executor.QueryFunnel(ctx, projectID, q)
-			if err != nil {
-				return nil, queryFailed(err)
-			}
-			funnelProperties = q.Properties()
-			funnelBreakdownLimit = q.BreakdownLimit()
-		}
-		funnelSeries, err := GroupFunnelSeries(ctx, funnelRows, funnelProperties, funnelBreakdownLimit)
+		result, err := executor.funnel(ctx, projectID, req)
 		if err != nil {
-			return nil, queryFailed(err)
+			return nil, err
 		}
-		resp.SetFunnel(insightsv1.FunnelResult_builder{Series: funnelSeries}.Build())
+		resp.SetFunnel(result)
 
 	case insightsv1.InsightType_INSIGHT_TYPE_RETENTION:
 		if retentionInValues(req.GetSpec()) {
@@ -324,7 +258,7 @@ func buildQueryError(ctx context.Context, projectID, insight string, usedRollup 
 }
 
 // queryFailed is the client-facing translation of an execution failure. The
-// detecting layer (Executor / Group*Series / ComputeFunnelTiming) already
+// detecting layer (Executor / Group*Series) already
 // logged + recorded via telemetry.RecordError at source; per telemetry.md this
 // downstream layer only translates and must not re-log or re-record.
 //

@@ -551,6 +551,11 @@ func TestRoleGatedRPCsAreGated(t *testing.T) {
 		"/dashboard.ideas.v1.IdeasService/Delete": true,
 		"/dashboard.ideas.v1.IdeasService/Test":   true,
 
+		"/dashboard.insightshares.v1.InsightSharesService/List":   true,
+		"/dashboard.insightshares.v1.InsightSharesService/Create": true,
+		"/dashboard.insightshares.v1.InsightSharesService/Update": true,
+		"/dashboard.insightshares.v1.InsightSharesService/Delete": true,
+
 		"/dashboard.trackinghealth.v1.TrackingHealthService/GetTrackingHealth": true,
 		"/shared.trackinghealth.v1.TrackingHealthService/GetTrackingHealth":    true,
 
@@ -790,6 +795,7 @@ func TestSelfWriteRPCs(t *testing.T) {
 	selfWrite := map[string]bool{
 		"/public.auth.v1.AuthService/SignInWithEmail":                    false,
 		"/public.auth.v1.AuthService/RequestMagicLink":                   false,
+		"/public.auth.v1.AuthService/DescribeMagicLink":                  false,
 		"/public.auth.v1.AuthService/CompleteMagicLink":                  false,
 		"/public.auth.v1.AuthService/CompleteOIDCSignIn":                 false,
 		"/public.auth.v1.AuthService/GetAuthConfig":                      false,
@@ -798,6 +804,7 @@ func TestSelfWriteRPCs(t *testing.T) {
 		"/public.auth.v1.AuthService/DiscoverSignIn":                     false,
 		"/public.auth.v1.AuthService/DemoSignIn":                         false,
 		"/public.dashboards.v1.SharedDashboardsService/Query":            false,
+		"/public.dashboards.v1.SharedDashboardsService/Unlock":           false,
 		"/public.protocol.v1.ProtocolService/CheckCompatibility":         false,
 		"/dashboard.orgs.v1.OrgsService/List":                            false,
 		"/dashboard.orgs.v1.OrgsService/Create":                          true,

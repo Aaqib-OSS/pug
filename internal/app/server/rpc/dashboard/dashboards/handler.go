@@ -135,6 +135,7 @@ func (s *Server) Update(
 		DefaultTimeRange:   req.Msg.GetDefaultTimeRange(),
 		DefaultGranularity: req.Msg.GetDefaultGranularity(),
 		IsPublic:           proto.ValueOrNil(req.Msg.HasIsPublic(), req.Msg.GetIsPublic),
+		SharePassword:      proto.ValueOrNil(req.Msg.HasSharePassword(), req.Msg.GetSharePassword),
 	})
 	if err != nil {
 		if errors.Is(err, coredashboards.ErrDashboardNotFound) {
@@ -291,6 +292,7 @@ func (s *Server) QueryDashboard(
 		// Server-authoritative: the project's stored reporting_timezone aligns the
 		// resolved preset window and every tile's bucket boundaries; not a client knob.
 		Timezone: principal.Project.ReportingTimezone,
+		SignedIn: true,
 	}
 	rendered, err := coredashboards.RenderDashboard(ctx, s.insights, dashboard, overrides)
 	if err != nil {

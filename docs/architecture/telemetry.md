@@ -23,7 +23,7 @@ All telemetry is bootstrapped in `internal/deps/telemetry/`. The server initiali
 
 `Conn` embeds `driver.Conn` rather than implementing it (the driver adds methods in minor releases and its doc comment says to embed), so a newly added method forwards **untraced** instead of breaking the build. Check for new driver methods on every version bump. `QueryFormat`/`InsertFormat` are HTTP-only: a native DSN gets `ErrFormatNativeUnsupported` before the pool is touched.
 
-**Configuration:** Setting an OTLP endpoint is what selects OTLP export (see *Export modes* below): `OTEL_EXPORTER_OTLP_ENDPOINT` (the conventional collector port is `4317`) or a per-signal `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`. Also set `OTEL_SERVICE_NAME` (strongly recommended: telemetry data will lack a service identifier without it). TLS is disabled by default (`OTEL_EXPORTER_OTLP_INSECURE` defaults to `true` when unset); set `OTEL_EXPORTER_OTLP_INSECURE=false` to enable TLS for production OTLP endpoints.
+**Configuration:** Setting an OTLP endpoint is what selects OTLP export (see *Export modes* below): `OTEL_EXPORTER_OTLP_ENDPOINT` (the conventional collector port is `4317`) or a per-signal `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`. Also set `OTEL_SERVICE_NAME` (strongly recommended: telemetry data will lack a service identifier without it). TLS is disabled by default (`OTEL_EXPORTER_OTLP_INSECURE` defaults to `true` when unset); set `OTEL_EXPORTER_OTLP_INSECURE=false` to enable TLS for production OTLP endpoints. The variable decides, not the endpoint's scheme: with `false`, an `http://` endpoint gets TLS too, and without it an `https://` one gets plaintext.
 
 **Export modes (auto-detected):**
 
@@ -35,6 +35,8 @@ There is no `PUG_OTEL` switch. `SetupSDK` calls `resolveOtelMode()`, which retur
 | None set | Noop trace/metric/log providers; application logs go to stdout as text via a slog handler (not the OTel log pipeline), no collector required |
 
 The mode is resolved once per process on the first `SetupSDK` call, so set the endpoint var(s) before starting the server or workers. A present-but-blank endpoint (e.g. `OTEL_EXPORTER_OTLP_ENDPOINT=`) counts as unset, so a conditionally-templated empty value can't silently flip pug into exporting at a collector that isn't there. For local dev with only `make infra`, leave the endpoint unset (stdout); run `make clickstack` and set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` when exporting to HyperDX.
+
+Only the first caller's shutdown ends telemetry; every later caller gets one that does nothing. So a process whose parts each call `SetupSDK`, such as `pug scheduler` with its passes or `pug dev` with its workers, must call it before it starts any of them, and shut down after the last one ends.
 
 **Tenant on logs and spans:** once an RPC knows its tenant, its log lines carry `org_id` and `project_id` and its server span carries `org.id` and `project.id`. `telemetry.SetTenant` sets both. `CorrelationInterceptor` gives each request an empty tenant, and these fill it:
 

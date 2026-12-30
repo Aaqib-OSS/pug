@@ -44,6 +44,7 @@ Phase 1 fixed the second and third. The first and fourth wait for phase 2.
 |---|---|---|---|
 | `api_keys` | API keys | request | delete |
 | `dashboard_shares` | public dashboard links | request | delete |
+| `insight_shares` | public links to single charts | request | delete |
 | `campaigns` | push campaigns | request | delete |
 | `projects.fcm_service_json` | the FCM service-account key | request | set to null |
 | `profile_devices` | push tokens | job | batches of 5,000 |
@@ -144,10 +145,10 @@ That closes a gap in the old code: a key created between the token listing and
 the delete was never dropped from the cache.
 
 From then on every project query skips the row: the project list,
-`x-project-id` auth and API-key lookups. So does the public share-link lookup,
-which used to read only `dashboard_shares`. Without that, a share created while
-the request runs would keep serving the project's data until the last step. The
-name is free for a new project at once.
+`x-project-id` auth and API-key lookups. So do the lookups of public links, to a
+dashboard or to a chart. Without that, a link created while the request runs would
+keep serving the project's data until the last step. The name is free for a new
+project at once.
 
 ### The job
 
@@ -401,7 +402,7 @@ then refetch the project list instead of refreshing the session.
 | | Cloud | Self-hosted |
 |---|---|---|
 | Delete button and RPC | same | same |
-| The job | a CronJob runs `pug cron purge` every 5 minutes | the operator schedules `pug cron purge`, like `pug cron usage` |
+| The job | a CronJob runs `pug cron purge` every 5 minutes | `pug scheduler` runs it every 5 minutes, or the operator schedules `pug cron purge` |
 | If the job never runs | | The project is hidden and its keys are dead, but its data stays. `project_deletions` shows it `pending`, and the server logs an error at every start. |
 | Usage rows | kept and billed | kept. Billing is off, so they only feed the usage page. |
 | Operator command | support deletes on request | the operator deletes without an org admin |
@@ -516,7 +517,7 @@ Tests:
 |---|---|
 | `internal/app/cron/purge`, `cmd/cron/purge` (new) | the pass: lock, root span, timeout, exit code. `cron.JobPurge` joins the lock keys. |
 | `internal/app/server` | a startup check that logs an error for any deletion stuck over a day |
-| `cmd/pug` | `pug cron purge`. `pug dev` lists it as not scheduled, like `pug cron usage`. |
+| `cmd/pug` | `pug cron purge` |
 | `.github/workflows/release.yaml`, `Makefile` | a `cron-purge` image beside `cron-usage` |
 | `CLAUDE.md` | `pug cron purge` beside `pug cron usage` |
 
