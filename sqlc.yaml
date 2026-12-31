@@ -42,7 +42,13 @@ sql:
           - column: "ideas.outcome"
             go_type:
               type: "[]byte"
+          - column: "saved_events.events"
+            go_type:
+              type: "[]byte"
           - column: "ideas.test"
+            go_type:
+              type: "[]byte"
+          - column: "self_analytics_events.event"
             go_type:
               type: "[]byte"
           - column: "week_summaries.details"
@@ -100,7 +106,13 @@ sql:
           - column: "ideas.outcome"
             go_type:
               type: "[]byte"
+          - column: "saved_events.events"
+            go_type:
+              type: "[]byte"
           - column: "ideas.test"
+            go_type:
+              type: "[]byte"
+          - column: "self_analytics_events.event"
             go_type:
               type: "[]byte"
           - column: "week_summaries.details"

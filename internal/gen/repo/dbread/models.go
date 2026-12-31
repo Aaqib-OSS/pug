@@ -274,14 +274,17 @@ type CronState struct {
 }
 
 type Customer struct {
-	CreateTime      pgtype.Timestamptz
-	DisplayName     string
-	Email           string
-	ID              string
-	PasswordHash    string
-	PictureUri      string
-	UpdateTime      pgtype.Timestamptz
-	EmailVerifiedAt pgtype.Timestamptz
+	CreateTime           pgtype.Timestamptz
+	DisplayName          string
+	Email                string
+	ID                   string
+	PasswordHash         string
+	PictureUri           string
+	UpdateTime           pgtype.Timestamptz
+	EmailVerifiedAt      pgtype.Timestamptz
+	AnalyticsOptOutTime  pgtype.Timestamptz
+	AnalyticsOptOutActor pgtype.Text
+	AnalyticsOptInTime   pgtype.Timestamptz
 }
 
 type CustomerIdentity struct {
@@ -583,6 +586,42 @@ type RetentionState struct {
 	RecordingDays         int64
 	RecordingPendingDays  pgtype.Int8
 	RecordingPendingSince pgtype.Timestamptz
+}
+
+type SavedEvent struct {
+	ID          string
+	ProjectID   string
+	DisplayName string
+	Events      []byte
+	Version     int64
+	CreateTime  pgtype.Timestamptz
+	UpdateTime  pgtype.Timestamptz
+	DeleteTime  pgtype.Timestamptz
+}
+
+type SelfAnalyticsEvent struct {
+	ProjectID  string
+	Kind       string
+	Key        string
+	CustomerID string
+	Event      []byte
+	CreateTime pgtype.Timestamptz
+	SentTime   pgtype.Timestamptz
+}
+
+type SelfAnalyticsMember struct {
+	ProjectID  string
+	OrgID      string
+	CustomerID string
+	Role       string
+}
+
+type SelfAnalyticsSubscription struct {
+	ProjectID          string
+	SubscriptionID     string
+	Status             string
+	PlanSlug           string
+	CurrentPeriodStart pgtype.Timestamptz
 }
 
 type UsageDaily struct {

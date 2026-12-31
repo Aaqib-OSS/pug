@@ -20,7 +20,7 @@ type funnelScan struct {
 	named chq.Condition   // those that belong to a try; no condition without same_properties
 }
 
-func newFunnelScan(req *insightsv1.QueryRequest, projectID string) (funnelScan, error) {
+func newFunnelScan(req *insightsv1.QueryRequest, projectID string, now time.Time) (funnelScan, error) {
 	spec := req.GetSpec()
 	if len(spec.GetEvents()) == 0 {
 		return funnelScan{}, errors.New("funnel: at least one step required")
@@ -37,10 +37,15 @@ func newFunnelScan(req *insightsv1.QueryRequest, projectID string) (funnelScan, 
 		}
 		scan.steps = append(scan.steps, cond)
 	}
+	to := req.GetTimeRange().GetTo().AsTime()
+	end := conversionEnd(to, spec.GetConversionWindow().AsDuration(), now)
+	if end.After(to) { // the others can come later, but not the first step
+		scan.steps[0] = chq.And(scan.steps[0], chq.Lt("e.occur_time", to))
+	}
 	scan.where = []chq.Condition{
 		chq.Eq("e.project_id", projectID),
 		chq.Gte("e.occur_time", req.GetTimeRange().GetFrom().AsTime()),
-		chq.Lt("e.occur_time", req.GetTimeRange().GetTo().AsTime()),
+		chq.Lt("e.occur_time", end),
 		cookielessExclusionCond(excludeCookielessForPersons(spec), "e"),
 		botExclusionCond(excludeBots(spec), "e"),
 		chq.Or(scan.steps...),
@@ -85,8 +90,8 @@ func stepMatchExpr(conds []string) string {
 }
 
 // placesPerMilli is how many places a millisecond has (see placesExpr): 64 for the last step an event fits, of which
-// it uses half, 32 for the first, 256 for its id and 32 for the step. Ten years of them, the longest range there is,
-// stay below 2^63.
+// it uses half, 32 for the first, 256 for its id and 32 for the step. They stay below 2^63 for 17 years, the ten that
+// dates can span and maxAfterDates.
 const placesPerMilli = 64 * 32 * 256 * 32
 
 // stepsCanShareEvent reports whether one event could fit two of these steps, such as a page view of /pricing in "any
@@ -124,26 +129,32 @@ func excludeEachOther(a, b *commonv1.EventFilter) bool {
 // do for "purchase, then purchase". Its strict_once mode doesn't, but keeps every way through the steps in memory: a
 // few people with 10,000 events are too much for it. So if two steps can share an event, windowFunnel goes by places
 // instead of times.
-func funnelLevelExpr(req *insightsv1.QueryRequest, conds []string) (string, error) {
+//
+// If named is a condition, only the events that it holds for count.
+func funnelLevelExpr(req *insightsv1.QueryRequest, conds []string, named chq.Condition) (string, error) {
 	windowSec, err := EffectiveWindowSec(req)
 	if err != nil {
 		return "", err
 	}
+	var onlyIf, condition string
+	if !named.IsZero() {
+		onlyIf, condition = "If", ", "+named.SQL()
+	}
 	if !stepsCanShareEvent(req.GetSpec().GetEvents()) {
-		return fmt.Sprintf("windowFunnel(%d)(toDateTime(e.occur_time), %s)", windowSec, strings.Join(conds, ", ")), nil
+		return fmt.Sprintf("windowFunnel%s(%d)(toDateTime(e.occur_time), %s%s)", onlyIf, windowSec, strings.Join(conds, ", "), condition), nil
 	}
 	from := req.GetTimeRange().GetFrom().AsTime()
 	window := req.GetTimeRange().GetTo().AsTime().Sub(from)
 	if limit := req.GetSpec().GetConversionWindow().AsDuration(); limit > 0 {
-		window = min(window, limit)
+		window = min(limit, window+maxAfterDates)
 	}
 	args := []string{placesExpr(conds, from) + " AS places"}
 	for i := range conds {
 		args = append(args, fmt.Sprintf("arrayMap(p -> p %% 32 = %d, places)", 31-i))
 	}
 	// Half a millisecond more, since the last event may have a later place in its millisecond than the first in its own.
-	return fmt.Sprintf("windowFunnelArray(%d)(%s)",
-		window.Milliseconds()*placesPerMilli+placesPerMilli/2-1, strings.Join(args, ", ")), nil
+	return fmt.Sprintf("windowFunnelArray%s(%d)(%s%s)", onlyIf,
+		window.Milliseconds()*placesPerMilli+placesPerMilli/2-1, strings.Join(args, ", "), condition), nil
 }
 
 // placesExpr is SQL for the places of an event e, an array with one for each step that it fits. A place is a number
@@ -159,6 +170,17 @@ func placesExpr(conds []string, from time.Time) string {
 		"arrayMap(s -> toUInt64(((((toUnixTimestamp64Milli(e.occur_time) - %d) * 64 + steps[-1]) * 32 + steps[1]) * 256"+
 			" + cityHash64(e.event_id) %% 256) * 32 - s), arrayFilter((s, fits) -> fits, range(1, %d), [%s]) AS steps)",
 		from.UnixMilli(), len(conds)+1, strings.Join(conds, ", "))
+}
+
+// placeExpr is SQL for the place of an event e that fits one step only. Events of the same millisecond go by their steps.
+func placeExpr(conds []string, from time.Time) string {
+	return fmt.Sprintf("toUInt64((toUnixTimestamp64Milli(e.occur_time) - %d) * %d + 31 * (1 + %s))",
+		from.UnixMilli(), placesPerMilli, stepMatchExpr(conds))
+}
+
+// placed is the time and the step (from 0) of a place.
+func placed(place uint64, from time.Time) (time.Time, int64) {
+	return time.UnixMilli(from.UnixMilli() + int64(place/placesPerMilli)), int64(31 - place%32)
 }
 
 // placedEventsExprs is SQL for a person's places in order, as the time and the step (from 0) of each.

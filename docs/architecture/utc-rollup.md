@@ -36,8 +36,9 @@ legacy `""` timezone.
 - Filtered tiles, funnels, retention, user flow, and breakdowns on
   non-materialized properties. They stay on raw `events`, and they keep slowing
   as a busy project grows. That is follow-up work.
-- Exact parity under duplicate delivery. The over-count caveat of migration 006
-  carries over unchanged.
+- Exact parity under duplicate delivery. A build counts an event that was sent
+  twice once (section 4), but the MV counts every copy sent after it, as migration
+  006's does.
 - No proto change. No field or RPC is added or renamed.
 
 ## 1. The server-zone bug in the daily rollup
@@ -141,6 +142,9 @@ ORDER BY (project_id, kind, dim_name, bucket, dim_value, cookieless, bot);
 
 - `bucket` carries its zone, so `toYYYYMM(bucket)` is a UTC month and any
   zone-less read of it still means UTC.
+- Migration 024 adds `correction` to this table and the daily one: what a repair
+  adds to `cnt` or takes off it (**Corrections** in
+  [clickhouse.md](clickhouse.md)).
 - The sorting key is the daily table's with `bucket` for `day`. A query reads
   one project, kind and dim_name, over a bucket range.
 - Monthly UTC partitions match retention's cut, the first of a UTC month
@@ -183,7 +187,7 @@ GROUP BY project_id, bucket, kind, dim_name, dim_value, cookieless, bot;
 
 The MV sees only inserts made after it exists, so history is loaded once. The
 split is on `events.insert_time` (DEFAULT `now64(3)`, set once per row at
-insert). Each row then goes to exactly one side:
+insert). Each row then belongs to exactly one side:
 - the MV takes rows with `insert_time >= cutover`;
 - the backfill takes rows with `insert_time < cutover`.
 
@@ -196,6 +200,11 @@ with the MV in place before the cutover, an insert that began without it is
 stamped before the cutover, and one stamped at or after the cutover began after
 the MV existed. `TestIntegration_InsertsStampRowsWhenTheyPickTheirViews` pins
 that on the tests' ClickHouse.
+
+An event that was sent twice is two rows of `events` until ClickHouse merges them.
+The backfill reads `events FINAL`, which counts such an event once, as its newest
+copy has it. If that copy came after the cutover, the backfill leaves the event to
+the MV, which counted it.
 
 Migration 019 runs the build, so `pug migrate` builds the rollup on every
 install, self-hosted ones included (decision 4). It is a Go migration
@@ -232,10 +241,13 @@ also runs on demand:
    running the build moves neither. The cutover needs no bucket alignment: a
    bucket it splits gets one part from the backfill and one from the MV, which
    the AggregatingMergeTree merges like any two inserts.
-4. For each UTC month of `occur_time`, oldest first, it inserts the month's rows
-   with `insert_time < cutover`, through the same SELECT as the MV. One INSERT
-   per month keeps each statement small. Each runs with `max_memory_usage`,
-   4 GiB unless `--max-memory-usage` says otherwise. The month bounds compare as
+4. For each UTC month of `occur_time`, oldest first, it inserts the month's events
+   with `insert_time < cutover`, through the MV's SELECT over `events FINAL`. One
+   INSERT per month keeps each statement small. Each runs with `max_memory_usage`,
+   4 GiB unless `--max-memory-usage` says otherwise, and with
+   `do_not_merge_across_partitions_select_final`: an event's copies share its
+   minute, and so its partition, and without the setting `FINAL` would read every
+   partition for each month. The month bounds compare as
    `DateTime64`: ClickHouse prunes parts by a whole-second `toDateTime` bound on
    `occur_time` as if it were a second earlier, which would drop a part whose
    rows all sit in a month's last second.
@@ -284,7 +296,7 @@ All in `internal/core/insights`:
     `to` rounded up to the next boundary.
   - A live `to` is the browser's clock, which the server's `now` has passed by
     the request's flight time. A `to` at or after `now` minus 2 minutes
-    (`rollup30mLiveSlack`) counts as live. The rollup then also counts what lies
+    (`liveSlack`) counts as live. The rollup then also counts what lies
     between `to` and the next boundary: the flight time's events, and any dated
     ahead of the clock by device clock skew. Raw stops at `to`.
   - A closed preset (Yesterday, Last week) ends at 23:59:59.999 local. With the
@@ -312,9 +324,11 @@ All in `internal/core/insights`:
     the edge's instants through `rollup30m.DimColumns`: the MV's expressions
     for the request's one dimension, built from the same list as the MV's
     `ARRAY JOIN` (`TestDimColumnsMatchSelect`). An edge row then has the
-    table's columns and values by construction. It reads no `ARRAY JOIN`:
-    ClickHouse 26.5's analyzer loses an `ARRAY JOIN`'s columns when a query
-    tests them with `IN` over a CTE, which a breakdown's top N does.
+    table's columns and values by construction, and a `correction` of 0, since
+    a repair corrects the table to what `events` holds. Its `in_events` says how
+    many events it is, and no correction takes a count below that. It reads no
+    `ARRAY JOIN`: ClickHouse 26.5's analyzer loses an `ARRAY JOIN`'s columns when
+    a query tests them with `IN` over a CTE, which a breakdown's top N does.
   - The builders read a CTE that unions the two where they would read the
     table: `rollup_src` in segmentation and top K, and in trends
     `rollup_src_<i>` on each event's `UNION ALL` branch, which keeps the
@@ -396,12 +410,20 @@ All in `internal/core/insights`:
   `$others`, each first checked to be served by the 30-minute route. In one
   more, an edge alone decides the top value of a top K and of a breakdown's
   top N.
+- **Corrections.** For a project whose events were sent twice, every read of a
+  count, from either rollup, equals that of a project whose events were sent once
+  as soon as the corrections are in: in rows of their own, and merged into the rows
+  they are about. Corrections with no such rows count nothing, and take nothing off
+  another week of a finding or off the events of an edge. Where corrections leave no
+  events, a chart or finding counts no visitors either.
 - **`""` is UTC.** A `""` project's buckets equal an `Etc/UTC` project's on the
   non-UTC server, and the profile heatmap's days are UTC dates there.
 - **Build.** On the non-UTC server, rows inserted on both sides of a cutover,
   including a late event whose `occur_time` is before the cutover but whose
   `insert_time` is after it, are counted exactly once, and a rerun without
-  `--truncate` is refused. With no stand-in for the wait, the cutover and the
+  `--truncate` is refused. An event that was sent twice before the cutover, or on
+  both sides of it, counts once, as its newest copy has it. Each month's backfill
+  reads that month's events alone. With no stand-in for the wait, the cutover and the
   wait follow ClickHouse's clock. An empty `events` table gets an MV with no
   cutover and no wait, unless an insert or an async insert's flush is under way,
   which a cutover's backfill then counts, or `system.processes` can't be read. A
