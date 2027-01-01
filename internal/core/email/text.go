@@ -2,6 +2,7 @@ package email
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pug-sh/pug/internal/core/email/templates"
@@ -122,4 +123,13 @@ func weekSummaryText(a WeekSummary) string {
 	fmt.Fprintf(&sb, "Open the chart:\n\n%s\n\n", a.ChartURL)
 	fmt.Fprintf(&sb, "%s Unsubscribe:\n\n%s\n", a.Footer, a.UnsubscribeURL)
 	return sb.String()
+}
+
+// endpointNewsText is the plaintext twin of the email about a proxy or a name.
+func endpointNewsText(n EndpointNews) string {
+	paragraphs := n.Paragraphs
+	if n.Record != "" {
+		paragraphs = slices.Insert(slices.Clone(paragraphs), 1, n.Record)
+	}
+	return strings.Join([]string{n.Headline(), strings.Join(paragraphs, "\n\n"), n.Button + ":", n.SettingsURL, n.Footer}, "\n\n") + "\n"
 }

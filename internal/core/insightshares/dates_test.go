@@ -134,6 +134,8 @@ func TestFitted(t *testing.T) {
 		"how often has no bars":                {kind(insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN), 3, hour, day},
 		"how often over years":                 {kind(insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN), 400, month, week},
 		"weekday and hour has no bars":         {kind(insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR), 60, month, day},
+		"new and lost by the hour":             {kind(insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST), 7, hour, day},
+		"new and lost by the month":            {kind(insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST), 60, month, month},
 		"retention by the week":                {kind(retention), 60, week, week},
 		"ranges of days by the hour":           {ranges, 7, hour, day},
 		"ranges of days by the week":           {ranges, 60, week, week},
@@ -238,7 +240,7 @@ func TestOpened_Query(t *testing.T) {
 	check("nothing asked, dates fixed", nil, unasked, ownByDay)
 	opened.AllowDateChanges = true
 	check("nothing asked", nil, unasked, ownByDay)
-	check("by the week", nil, week, coredashboards.DashboardQueryOverrides{TimeRange: rangeOf("2026-03-08T00:00:00Z", "2026-03-24T05:15:00Z"), Granularity: week, Timezone: "UTC", Now: own.now})
+	check("by the week", nil, week, coredashboards.DashboardQueryOverrides{TimeRange: rangeOf("2026-03-09T00:00:00Z", "2026-03-24T05:15:00Z"), Granularity: week, Timezone: "UTC", Now: own.now})
 	// Too long a range for a granularity is the chart's to refuse, with its reason.
 	check("by the minute", nil, minute, coredashboards.DashboardQueryOverrides{TimeRange: opened.TimeRange, Granularity: minute, Timezone: "UTC", Now: own.now})
 	// Other dates come as somebody picked them, so they are drawn like a dashboard's: at the exact clock.

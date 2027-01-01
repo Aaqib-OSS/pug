@@ -74,7 +74,7 @@ func TestList_ByEvent(t *testing.T) {
 	}
 	testutil.InsertEvents(ctx, t, ch.Conn, events...)
 	service := coreprofiles.NewService(nil, ch.Conn).WithLimitedReader(insights.NewExecutor(ch.Conn))
-	client := newProfilesTestClient(t, NewServer(service), projectID)
+	client := newProfilesTestClient(t, NewServer(service, nil), projectID)
 
 	req := profilesv1.ListRequest_builder{
 		Sort:           profilesv1.ProfileListSort_PROFILE_LIST_SORT_EVENT.Enum(),
@@ -138,7 +138,7 @@ func TestList_ByEventAndTrait(t *testing.T) {
 	}
 	testutil.InsertEvents(ctx, t, ch.Conn, events...)
 	service := coreprofiles.NewService(nil, ch.Conn).WithLimitedReader(insights.NewExecutor(ch.Conn))
-	client := newProfilesTestClient(t, NewServer(service), projectID)
+	client := newProfilesTestClient(t, NewServer(service, nil), projectID)
 
 	notPro := []*commonv1.PropertyFilter{commonv1.PropertyFilter_builder{
 		Property: proto.String("plan"),
@@ -181,11 +181,97 @@ func TestList_ByEventAndTrait(t *testing.T) {
 	}
 }
 
+// The people behind a chart that is filtered by where sessions began are those who did its event in such a session. Their
+// other sessions don't count, and a filter on the event itself stands beside it.
+func TestList_ByEventOfSessions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	ctx := context.Background()
+	ch := testutil.SetupClickHouse(t)
+	projectID := xid.New().String()
+	var events []testutil.Event
+	for _, visit := range []struct {
+		person     string
+		start      time.Duration // from the start of eventDay
+		from, last string
+		amounts    []string
+	}{
+		{"anon-a", -10 * time.Minute, "/ad", "/bye", []string{"10", "20"}}, // from the evening before
+		{"anon-a", 10 * time.Hour, "/home", "/bye", []string{"5"}},
+		{"anon-b", 11 * time.Hour, "/home", "/ad", []string{"40"}},
+		{"anon-c", 12 * time.Hour, "/ad", "/home", []string{"20"}},
+	} {
+		session := uuid.NewString()
+		add := func(kind, path, amount string, after time.Duration) {
+			events = append(events, testutil.Event{
+				EventID: uuid.NewString(), ProjectID: projectID, DistinctID: visit.person, Kind: kind, SessionID: session,
+				Auto: map[string]string{"$pathname": path}, Custom: map[string]string{"amount": amount}, OccurTime: eventDay.Add(visit.start + after),
+			})
+		}
+		add("page_view", visit.from, "", 0)
+		for i, amount := range visit.amounts {
+			add("purchase", "/checkout", amount, time.Duration(20+i)*time.Minute)
+		}
+		add("page_view", visit.last, "", 30*time.Minute)
+	}
+	testutil.InsertEvents(ctx, t, ch.Conn, events...)
+	service := coreprofiles.NewService(nil, ch.Conn).WithLimitedReader(insights.NewExecutor(ch.Conn))
+	client := newProfilesTestClient(t, NewServer(service, nil), projectID)
+
+	by := func(source commonv1.PropertySource, property, value string) *commonv1.PropertyFilter {
+		return commonv1.PropertyFilter_builder{
+			Property: proto.String(property), Operator: commonv1.FilterOperator_FILTER_OPERATOR_EQUALS.Enum(), Value: proto.String(value), Source: source.Enum(),
+		}.Build()
+	}
+	twenty := by(commonv1.PropertySource_PROPERTY_SOURCE_CUSTOM, "amount", "20")
+	fromAd := by(commonv1.PropertySource_PROPERTY_SOURCE_SESSION_ENTRY, "$pathname", "/ad")
+	endedOnBye := by(commonv1.PropertySource_PROPERTY_SOURCE_SESSION_EXIT, "$pathname", "/bye")
+	for _, tc := range []struct {
+		name   string
+		own    []*commonv1.PropertyFilter
+		beside []*commonv1.PropertyFilter
+		want   []string
+	}{
+		{"all", nil, nil, []string{"anon-a 3", "anon-b 1", "anon-c 1"}},
+		{"from a page", nil, []*commonv1.PropertyFilter{fromAd}, []string{"anon-a 2", "anon-c 1"}},
+		{"to a page", nil, []*commonv1.PropertyFilter{endedOnBye}, []string{"anon-a 3"}},
+		{"from one page to another", nil, []*commonv1.PropertyFilter{fromAd, endedOnBye}, []string{"anon-a 2"}},
+		{"by the event beside it", nil, []*commonv1.PropertyFilter{twenty}, []string{"anon-a 1", "anon-c 1"}},
+		{"from a page, by the event's own filter", []*commonv1.PropertyFilter{twenty}, []*commonv1.PropertyFilter{fromAd}, []string{"anon-a 1", "anon-c 1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			did := didOn("purchase", 1, nil)
+			did.GetEvent().SetFilters(tc.own)
+			did.SetPropertyFilters(tc.beside)
+			var got []string
+			for _, page := range receiveListPages(t, ctx, client, profilesv1.ListRequest_builder{EventCondition: did}.Build()) {
+				for _, p := range page.GetProfiles() {
+					got = append(got, fmt.Sprintf("%s %d", p.GetId(), p.GetEventSummary().GetCount()))
+				}
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("listed %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // A token goes on in one list of people by event. Another event, other dates or
 // another measure make another list, in which it would skip or repeat people,
 // so the handler refuses it under every sort, before it reads anything.
 func TestList_RejectsTokenFromAnotherEvent(t *testing.T) {
 	purchases := didOn("purchase", 7, nil)
+	ofSessionsFrom := func(path string) *profilesv1.ProfileListEventCondition {
+		did := didOn("purchase", 7, nil)
+		did.SetPropertyFilters([]*commonv1.PropertyFilter{commonv1.PropertyFilter_builder{
+			Property: proto.String("$pathname"), Operator: commonv1.FilterOperator_FILTER_OPERATOR_EQUALS.Enum(), Value: proto.String(path),
+			Source: commonv1.PropertySource_PROPERTY_SOURCE_SESSION_ENTRY.Enum(),
+		}.Build()})
+		return did
+	}
 	for _, tc := range []struct {
 		name         string
 		issued, sent *profilesv1.ProfileListEventCondition
@@ -194,24 +280,26 @@ func TestList_RejectsTokenFromAnotherEvent(t *testing.T) {
 		{"other dates", purchases, didOn("purchase", 8, nil)},
 		{"a measure", purchases, didOn("purchase", 7, sumOf("amount"))},
 		{"another measure", didOn("purchase", 7, sumOf("amount")), didOn("purchase", 7, sumOf("tax"))},
+		{"another page that sessions began on", ofSessionsFrom("/ad"), ofSessionsFrom("/home")},
+		{"any page that sessions began on", ofSessionsFrom("/ad"), purchases},
 		{"no event any more", purchases, nil},
 		{"no event before", nil, purchases},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			digest, err := eventDigest(tc.issued)
+			digest, err := conditionDigest(profilesv1.ListRequest_builder{EventCondition: tc.issued}.Build())
 			if err != nil {
-				t.Fatalf("eventDigest: %v", err)
+				t.Fatalf("conditionDigest: %v", err)
 			}
 			token, err := profileListCursor{
-				Order: coreprofiles.ListOrder{Sort: coreprofiles.ListSortCreateTime},
-				Event: digest,
-				Key:   coreprofiles.ListKey{ID: "anon-1", HasValue: true},
+				Order:     coreprofiles.ListOrder{Sort: coreprofiles.ListSortCreateTime},
+				Condition: digest,
+				Key:       coreprofiles.ListKey{ID: "anon-1", HasValue: true},
 			}.encode()
 			if err != nil {
 				t.Fatalf("encode: %v", err)
 			}
 
-			s := NewServer(coreprofiles.NewService(nil, nil))
+			s := NewServer(coreprofiles.NewService(nil, nil), nil)
 			err = s.List(authCtx("proj_1"), connect.NewRequest(profilesv1.ListRequest_builder{
 				PageToken: proto.String(token), EventCondition: tc.sent,
 			}.Build()), nil)
@@ -231,7 +319,7 @@ func (r failingReader) EachRow(context.Context, string, string, string, []any, f
 // reader, and says which limit it hit.
 func TestList_EventPastItsLimit(t *testing.T) {
 	tooSlow := &insights.LimitError{Reason: commonerrorsv1.ErrorReason_ERROR_REASON_QUERY_TOO_SLOW, Message: "It ran too long."}
-	s := NewServer(coreprofiles.NewService(nil, &countingConn{}).WithLimitedReader(failingReader{tooSlow}))
+	s := NewServer(coreprofiles.NewService(nil, &countingConn{}).WithLimitedReader(failingReader{tooSlow}), nil)
 	err := s.List(authCtx("proj_1"), connect.NewRequest(profilesv1.ListRequest_builder{
 		EventCondition: didOn("purchase", 7, nil),
 	}.Build()), nil)
@@ -249,7 +337,7 @@ func TestList_RejectsEventFilter(t *testing.T) {
 		Operator: commonv1.FilterOperator_FILTER_OPERATOR_GT.Enum(),
 		Value:    proto.String("many"),
 	}.Build()})
-	s := NewServer(coreprofiles.NewService(nil, nil))
+	s := NewServer(coreprofiles.NewService(nil, nil), nil)
 	err := s.List(authCtx("proj_1"), connect.NewRequest(profilesv1.ListRequest_builder{EventCondition: did}.Build()), nil)
 	wantRefused(t, err, connect.CodeInvalidArgument, apperr.ReasonInvalidProfileFilter)
 }
@@ -269,7 +357,7 @@ func TestList_RejectsOversizedEventList(t *testing.T) {
 		}.Build(),
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := NewServer(coreprofiles.NewService(nil, nil))
+			s := NewServer(coreprofiles.NewService(nil, nil), nil)
 			err := s.List(authCtx("proj_1"), connect.NewRequest(req), nil)
 			got := wantRefused(t, err, connect.CodeInvalidArgument, apperr.ReasonInvalidProfileFilter)
 			if !strings.Contains(got, "256 KiB") {

@@ -53,6 +53,8 @@ Phase 1 fixed the second and third. The first and fourth wait for phase 2.
 | `annotations` | chart notes | job, last step | cascade from `projects` |
 | `goals` | what the project wants visitors to do | job, last step | cascade from `projects` |
 | `saved_events` | names for events that mean the same | job, last step | cascade from `projects` |
+| `endpoints` | its proxies on the customer's own site, and its names on their domain | job, last step | cascade from `projects` |
+| `edge_names` | each name that Cloudflare may have for pug, whoever's it is | request, then `pug cron endpoints` | the request marks the project's names. A row goes once Cloudflare has deleted the name, mostly within five minutes ([own-domain.md](own-domain.md), "What Cloudflare has") |
 | `ideas` | why the project's people think visitors do it, and what the tests found | job, last step | cascade from `projects` |
 | `week_summaries` | how its weeks went, with copies of its notes | job, last step | cascade from `projects` |
 | `alert_emails` | alert emails about its notes and weeks, sent or waiting | job, last step | cascade from `annotations` or `week_summaries` |
@@ -136,8 +138,10 @@ transaction.
    hard delete did the same.
 2. Insert the `project_deletions` row as `pending`.
 3. Delete the project's API keys, share links and campaigns.
-4. Clear `fcm_service_json`.
-5. Set `projects.deletion_time` to now.
+4. Mark its names on the customer's domain in `edge_names`, for Cloudflare to
+   delete them.
+5. Clear `fcm_service_json`.
+6. Set `projects.deletion_time` to now.
 
 After the transaction it drops the keys from the Redis cache, as the old delete
 did. It does so even when the commit reports an error, because the commit may
@@ -277,13 +281,16 @@ Three things cover this, with no change to the ingest path.
 
 1. **The hour's wait.** Keys are dead by then. Workers retry for under a minute
    before a message goes to the DLQ. So queues have drained, unless a worker was
-   down.
+   down, or waited because its database was.
 2. **Done means empty after every delete finished.** Rows that land mid-way get
    another round.
 3. **The 30-day watch.** 30 days is the streams' `max_age`. Until then, a worker
    coming back from a long outage, or a consumer recreated with
-   `deliver_policy: all`, could replay the project's messages. After it, no copy
-   exists anywhere in NATS.
+   `deliver_policy: all`, could replay the project's messages. After it, none is
+   left for a worker to read, and only a worker that has waited for its database
+   since before then can still hold one. A dead letter is kept for 30 days of its
+   own, so whatever sends one back to its stream must skip deleted projects, as
+   `pug events restore` does.
 
 ## Usage and billing
 

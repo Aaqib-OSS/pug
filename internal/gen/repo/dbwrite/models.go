@@ -336,6 +336,14 @@ type DashboardTile struct {
 	UpdateTime    pgtype.Timestamptz
 }
 
+type EdgeName struct {
+	Name        string
+	Target      string
+	DropTime    pgtype.Timestamptz
+	NextAskTime pgtype.Timestamptz
+	CreateTime  pgtype.Timestamptz
+}
+
 type EmailActionToken struct {
 	ID              string
 	CustomerID      pgtype.Text
@@ -346,6 +354,27 @@ type EmailActionToken struct {
 	ExpiresAt       pgtype.Timestamptz
 	ConsumedAt      pgtype.Timestamptz
 	CreateTime      pgtype.Timestamptz
+}
+
+type Endpoint struct {
+	ID           string
+	ProjectID    string
+	Kind         string
+	Address      string
+	Proxy        string
+	Problem      string
+	ProblemTime  pgtype.Timestamptz
+	ProblemCount int32
+	AnswerTime   pgtype.Timestamptz
+	CheckTime    pgtype.Timestamptz
+	EventTime    pgtype.Timestamptz
+	CreatedBy    pgtype.Text
+	CreateTime   pgtype.Timestamptz
+	Told         string
+	Telling      bool
+	StopToldTime pgtype.Timestamptz
+	Target       string
+	FoundTarget  string
 }
 
 type ErasureBatch struct {
@@ -519,6 +548,8 @@ type Project struct {
 	RecordingMaskAllText   bool
 	RecordingTriggers      []byte
 	RecordingCapped        bool
+	Proxies                []string
+	Names                  []string
 }
 
 type ProjectDeletion struct {

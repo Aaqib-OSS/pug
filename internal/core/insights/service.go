@@ -20,6 +20,7 @@ import (
 	"github.com/pug-sh/pug/internal/core/insights/tilecache"
 	"github.com/pug-sh/pug/internal/deps/telemetry"
 	commonv1 "github.com/pug-sh/pug/internal/gen/proto/common/v1"
+	insightsv1 "github.com/pug-sh/pug/internal/gen/proto/shared/insights/v1"
 	"github.com/pug-sh/pug/internal/slogx"
 )
 
@@ -27,28 +28,54 @@ const (
 	schemaCacheTTL          = 5 * time.Minute
 	valuesCacheTTL          = 10 * time.Minute
 	valuesExhaustedCacheTTL = 1 * time.Hour
+	// absentCacheTTL is for an answer without the event asked about. That may only be early: the dashboard lets people pick
+	// an event before it comes in, and asks for it every minute until it has.
+	absentCacheTTL = 30 * time.Second
+	// noValuesCacheTTL is for a property without any value, which may be early too. It is longer, since finding none reads
+	// every event of the last 30 days that could have one.
+	noValuesCacheTTL = 5 * time.Minute
 )
 
 type Service struct {
-	executor *Executor
-	redis    *redis.Client
-	tiles    *tilecache.Store
-	pace     pace
+	executor    *Executor
+	redis       *redis.Client
+	tiles       *tilecache.Store
+	savedEvents SavedEvents
+	pace        pace
 }
 
-func NewService(executor *Executor, redis *redis.Client) *Service {
+// SavedEvents is *savedevents.Service.
+type SavedEvents interface {
+	// Fill returns a copy of chart that holds the events which its saved events stand for, and what each of those is called,
+	// by its kind in the chart.
+	Fill(ctx context.Context, projectID string, chart *insightsv1.InsightQuerySpec) (*insightsv1.InsightQuerySpec, map[string]string, error)
+}
+
+// ServiceOption configures a Service.
+type ServiceOption func(*Service)
+
+// WithSavedEvents has the service answer charts of a project's saved events, which are an error without it.
+func WithSavedEvents(saved SavedEvents) ServiceOption {
+	return func(s *Service) { s.savedEvents = saved }
+}
+
+func NewService(executor *Executor, redis *redis.Client, opts ...ServiceOption) *Service {
 	if executor == nil {
 		panic("insights: executor is nil")
 	}
 	if redis == nil {
 		panic("insights: redis is nil")
 	}
-	return &Service{
+	s := &Service{
 		executor: executor,
 		redis:    redis,
 		tiles:    tilecache.NewStore(redis),
 		pace:     defaultPace,
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func variantTypeToPropertyValueType(raw string) commonv1.PropertyValueType {
@@ -381,11 +408,15 @@ func (s *Service) GetFilterSchema(ctx context.Context, projectID, eventKind stri
 		return resp, nil
 	}
 
+	ttl := schemaCacheTTL
+	if eventKind != "" && !slices.ContainsFunc(eventMetas, func(m AggregateKeyMeta) bool { return m.Key == eventKind }) {
+		ttl = absentCacheTTL
+	}
 	if data, err := proto.Marshal(resp); err != nil {
 		slog.ErrorContext(ctx, "failed to marshal filter schema for cache", slogx.Error(err),
 			slog.String("project_id", projectID))
 		telemetry.RecordError(ctx, err)
-	} else if err := s.redis.Set(ctx, cacheKey, data, schemaCacheTTL).Err(); err != nil {
+	} else if err := s.redis.Set(ctx, cacheKey, data, ttl).Err(); err != nil {
 		slog.WarnContext(ctx, "failed to cache filter schema", slogx.Error(err),
 			slog.String("project_id", projectID))
 	}
@@ -432,6 +463,8 @@ func (s *Service) GetPropertyValues(ctx context.Context, projectID, propertyKey,
 	var values []string
 	var err error
 
+	// What a session began or ended on has the values of its events, which are asked for by those.
+	//exhaustive:ignore
 	switch source {
 	case commonv1.PropertySource_PROPERTY_SOURCE_AUTO:
 		sql, args, buildErr := BuildAutoPropertyValuesQuery(projectID, propertyKey, eventKind)
@@ -473,7 +506,10 @@ func (s *Service) GetPropertyValues(ctx context.Context, projectID, propertyKey,
 	}
 
 	ttl := valuesCacheTTL
-	if len(values) < PropertyValuesLimit {
+	switch {
+	case len(values) == 0:
+		ttl = noValuesCacheTTL
+	case len(values) < PropertyValuesLimit:
 		ttl = valuesExhaustedCacheTTL
 	}
 	if data, err := json.Marshal(values); err != nil {

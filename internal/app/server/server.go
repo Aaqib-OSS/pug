@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"connectrpc.com/authn"
+	"connectrpc.com/connect"
 	"connectrpc.com/grpcreflect"
 	"github.com/pug-sh/pug/internal/app/cron"
 	"github.com/pug-sh/pug/internal/app/server/mcp"
@@ -23,6 +24,7 @@ import (
 	billingrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/billing"
 	"github.com/pug-sh/pug/internal/app/server/rpc/dashboard/customers"
 	dashboardsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/dashboards"
+	endpointsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/endpoints"
 	ideasrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/ideas"
 	insightsharesrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/insightshares"
 	mcpgrantsrpc "github.com/pug-sh/pug/internal/app/server/rpc/dashboard/mcpgrants"
@@ -61,6 +63,7 @@ import (
 	"github.com/pug-sh/pug/internal/core/billing/subscription"
 	corecustomers "github.com/pug-sh/pug/internal/core/customers"
 	coredashboards "github.com/pug-sh/pug/internal/core/dashboards"
+	coreendpoints "github.com/pug-sh/pug/internal/core/endpoints"
 	corefindings "github.com/pug-sh/pug/internal/core/findings"
 	coregoals "github.com/pug-sh/pug/internal/core/goals"
 	coreideas "github.com/pug-sh/pug/internal/core/ideas"
@@ -86,6 +89,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/billing/v1/billingv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/customers/v1/customersv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/dashboards/v1/dashboardsv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/dashboard/endpoints/v1/endpointsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/ideas/v1/ideasv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/insightshares/v1/insightsharesv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/mcpgrants/v1/mcpgrantsv1connect"
@@ -96,6 +100,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/dashboard/usage/v1/usagev1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/public/auth/v1/authv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/public/dashboards/v1/publicdashboardsv1connect"
+	"github.com/pug-sh/pug/internal/gen/proto/public/endpoint/v1/endpointv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/public/protocol/v1/protocolv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/events/v1/eventsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/sdk/profiles/v1/sdkprofilesv1connect"
@@ -113,6 +118,7 @@ import (
 	"github.com/pug-sh/pug/internal/gen/proto/shared/savedevents/v1/savedeventsv1connect"
 	"github.com/pug-sh/pug/internal/gen/proto/shared/trackinghealth/v1/sharedtrackinghealthv1connect"
 	"github.com/pug-sh/pug/internal/gen/repo/dbread"
+	"github.com/pug-sh/pug/internal/httpx"
 	"github.com/pug-sh/pug/internal/slogx"
 	"github.com/pug-sh/pug/internal/useragent"
 	"github.com/pug-sh/pug/internal/version"
@@ -172,7 +178,8 @@ func start(ctx context.Context, d *deps) error {
 	warnStalledErasures(ctx, queriesRo.HasStalledEraseRequests)
 	orgsSvc := coreorgs.NewServiceWithRoleCache(d.pgRo, d.pgW, d.nats, d.redis.Unwrap()).WithSSOConnections(sso.cipher, sso.checkIssuer)
 	insightsExecutor := newInsightsExecutor(ctx, d)
-	insightsSvc := coreinsights.NewService(insightsExecutor, d.redis.Unwrap())
+	savedEventsSvc := coresavedevents.NewService(d.pgW, insightsExecutor)
+	insightsSvc := coreinsights.NewService(insightsExecutor, d.redis.Unwrap(), coreinsights.WithSavedEvents(savedEventsSvc))
 	shareGate, err := sharelinks.NewGate(d.jwtKey, d.redis.Unwrap(), time.Now)
 	if err != nil {
 		return err
@@ -203,6 +210,17 @@ func start(ctx context.Context, d *deps) error {
 		appverificationrpc.NewServer(appverification.NewService(d.pgW)), handlerOpts)
 	dashboardsPath, dashboardsHandler := dashboardsv1connect.NewDashboardsServiceHandler(
 		dashboardsrpc.NewServer(dashboardsSvc, insightsSvc), handlerOpts)
+	endpointChecker, endpointAnswers, err := newEndpointCheck(ctx, d.jwtKey)
+	if err != nil {
+		return err
+	}
+	endpointPath, endpointHandler := endpointv1connect.NewEndpointServiceHandler(endpointAnswers, handlerOpts)
+	endpointsSvc := coreendpoints.NewService(d.pgW, d.redis.Unwrap(), projectsSvc, endpointChecker)
+	endpointsJob := cron.NewState(d.pgRo, d.pgW, cron.JobEndpoints)
+	endpointsPath, endpointsHandler := endpointsv1connect.NewEndpointsServiceHandler(
+		endpointsrpc.NewServer(endpointsSvc, func(ctx context.Context) (time.Time, error) {
+			return endpointsJob.LastRun(ctx, cron.TaskCheckEndpoints)
+		}), handlerOpts)
 	insightSharesSvc := coreinsightshares.NewService(d.pgW)
 	insightSharesPath, insightSharesHandler := insightsharesv1connect.NewInsightSharesServiceHandler(
 		insightsharesrpc.NewServer(insightSharesSvc), handlerOpts)
@@ -287,7 +305,7 @@ func start(ctx context.Context, d *deps) error {
 	goalsPath, goalsHandler := goalsv1connect.NewGoalsServiceHandler(
 		goalsrpc.NewServer(goalsSvc), handlerOpts)
 	savedEventsPath, savedEventsHandler := savedeventsv1connect.NewSavedEventsServiceHandler(
-		savedeventsrpc.NewServer(coresavedevents.NewService(d.pgW, insightsExecutor)), handlerOpts)
+		savedeventsrpc.NewServer(savedEventsSvc), handlerOpts)
 	sharedIdeasPath, sharedIdeasHandler := sharedideasv1connect.NewIdeasServiceHandler(
 		sharedideasrpc.NewServer(ideasSvc), handlerOpts)
 	sharedTrackingHealthPath, sharedTrackingHealthHandler := sharedtrackinghealthv1connect.NewTrackingHealthServiceHandler(
@@ -303,9 +321,10 @@ func start(ctx context.Context, d *deps) error {
 		activityrpc.NewServer(d.ch, insightsSvc, dbread.New(d.pgRo)), handlerOpts)
 	profilesSvc := coreprofiles.NewService(d.pgW, d.ch).WithLimitedReader(insightsExecutor)
 	sharedProfilesPath, sharedProfilesHandler := profilesv1connect.NewProfilesServiceHandler(
-		sharedprofilesrpc.NewServer(profilesSvc), handlerOpts)
+		sharedprofilesrpc.NewServer(profilesSvc, insightsSvc), handlerOpts)
 
 	// SDK
+	fromVisitor := connect.WithInterceptors(pogrpc.SDKInterceptors(endpointsSvc)...)
 	geoProvider, err := newGeoProvider(ctx)
 	if err != nil {
 		return err
@@ -317,7 +336,7 @@ func start(ctx context.Context, d *deps) error {
 	crawlerIPs := crawlerips.New(ctx, d.crawlerRanges, crawler.RangeURLs())
 	eventsPath, eventsHandler := eventsv1connect.NewEventsServiceHandler(
 		eventsrpc.NewServer(d.nats.GetJetStream(), geoProvider, uaParser,
-			cookieless.New(d.redis.Unwrap()), crawlerIPs), handlerOpts)
+			cookieless.New(d.redis.Unwrap()), crawlerIPs), handlerOpts, fromVisitor)
 
 	mux := http.NewServeMux()
 
@@ -339,6 +358,7 @@ func start(ctx context.Context, d *deps) error {
 	// Public (CORS, no auth)
 	handle(authPath, pogrpc.WithCORS(ctx, d.corsOrigins, authHandler))
 	handle(publicDashboardsPath, pogrpc.WithCORS(ctx, d.corsOrigins, publicDashboardsHandler))
+	handle(endpointPath, pogrpc.WithSDKCORS(endpointHandler))
 
 	// Dashboard only (CORS + JWT auth)
 	handle(orgsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(orgsHandler)))
@@ -349,6 +369,7 @@ func start(ctx context.Context, d *deps) error {
 	handle(alertsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(alertsHandler)))
 	handle(audiencesPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(audiencesHandler)))
 	handle(ideasPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(ideasHandler)))
+	handle(endpointsPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(endpointsHandler)))
 	handle(insightSharesPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(insightSharesHandler)))
 	handle(trackingHealthPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(trackingHealthHandler)))
 	handle(customersPath, pogrpc.WithCORS(ctx, d.corsOrigins, dashboardMW.Wrap(customersHandler)))
@@ -379,12 +400,12 @@ func start(ctx context.Context, d *deps) error {
 	// What a server isn't set up for stays unmounted, and CheckCompatibility says disabled.
 	if d.profiles.Enabled {
 		path, handler := sdkprofilesv1connect.NewProfilesSDKServiceHandler(
-			sdkprofilesrpc.NewServer(d.nats.GetJetStream()), handlerOpts)
+			sdkprofilesrpc.NewServer(d.nats.GetJetStream()), handlerOpts, fromVisitor)
 		handle(path, pogrpc.WithSDKCORS(sdkMW.Wrap(handler)))
 	}
 	if d.recordings != nil {
 		path, handler := sdkrecordingsv1connect.NewRecordingsServiceHandler(
-			sdkrecordingsrpc.NewServer(corerecordings.NewChunkPublisher(d.nats.GetJetStream()), recordingsElig, recordingsLimits), handlerOpts)
+			sdkrecordingsrpc.NewServer(corerecordings.NewChunkPublisher(d.nats.GetJetStream()), recordingsElig, recordingsLimits), handlerOpts, fromVisitor)
 		handle(path, pogrpc.WithSDKCORS(sdkMW.Wrap(handler)))
 	}
 
@@ -435,9 +456,13 @@ func start(ctx context.Context, d *deps) error {
 	// the interceptor chain) carry an error_id too. ReadTimeout stays unset: it
 	// would cap the body as tightly as the headers, and WithRequestLimits already
 	// bounds the body's size and time.
+	api, err := forProxies(ctx, mux, httpx.NewClient(10*time.Second))
+	if err != nil {
+		return err
+	}
 	server := &http.Server{
 		Addr:              ":" + d.port,
-		Handler:           pogrpc.WithCorrelationID(pogrpc.WithRequestLimits(mux)),
+		Handler:           pogrpc.WithCorrelationID(pogrpc.WithRequestLimits(api)),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 

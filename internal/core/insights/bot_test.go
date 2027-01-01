@@ -140,6 +140,18 @@ func TestBotExclusion_EveryInsightType(t *testing.T) {
 			return []botScan{{"raw", sql, botNeedleAliased, 1}}
 		},
 
+		// Any event reads everybody's first time from another table.
+		insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST: func(t *testing.T, include bool) []botScan {
+			scan := func(name, kind string) botScan {
+				spec := insightsv1.InsightQuerySpec_builder{Events: eventQueries(kind), IncludeBots: proto.Bool(include)}.Build()
+				from := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+				sql, _, err := newAndLostQuery(rollupDayReq(spec), "p1", from, from.AddDate(0, 0, 8))
+				must(t, err)
+				return botScan{name, sql, botNeedleAliased, 2}
+			}
+			return []botScan{scan("one event", "page_view"), scan("any event", "")}
+		},
+
 		insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR: func(t *testing.T, include bool) []botScan {
 			spec := rollupSegSpec(uu, "page_view")
 			spec.SetInsightType(insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR)
@@ -195,6 +207,8 @@ func TestBotExclusion_EveryInsightType(t *testing.T) {
 			must(t, err)
 			timing, err := BuildFunnelTimingQuery(req, "p1", time.Now())
 			must(t, err)
+			points, err := BuildFunnelPointsQuery(req, "p1", time.Now())
+			must(t, err)
 			req.GetSpec().SetSameProperties([]string{"order_id"})
 			timingByTry, err := BuildFunnelTimingQuery(req, "p1", time.Now())
 			must(t, err)
@@ -202,8 +216,8 @@ func TestBotExclusion_EveryInsightType(t *testing.T) {
 			must(t, err)
 			return []botScan{
 				{"counts", counts.SQL(), botNeedleAliased, 1},
-				// windowFunnel pre-filter + tagged CTE.
-				{"timing", timing.SQL(), botNeedleAliased, 2},
+				{"points", points.SQL(), botNeedleAliased, 1},
+				{"timing", timing.SQL(), botNeedleAliased, 1},
 				{"timing by try", timingByTry.SQL(), botNeedleAliased, 1},
 				{"step events", stepEvents, botNeedleAliased, 1},
 			}
@@ -243,11 +257,13 @@ func TestBotExclusion_EveryInsightType(t *testing.T) {
 				UserFlow:    &insightsv1.UserFlowQuery{},
 				IncludeBots: proto.Bool(include),
 			}.Build())
-			q, err := BuildUserFlowQuery(req, "p1")
+			q, err := newPathScan(req, "p1", time.Now()).moves()
+			must(t, err)
+			sql, _, err := q.Build()
 			must(t, err)
 			// Groups by session, so the predicate is session-level; a row-level
 			// one would leave a straddling session as a truncated path.
-			return []botScan{{"raw", q.SQL(), botSessionNeedle, 1}}
+			return []botScan{{"raw", sql, botSessionNeedle, 1}}
 		},
 
 		insightsv1.InsightType_INSIGHT_TYPE_TOP_K: func(t *testing.T, include bool) []botScan {

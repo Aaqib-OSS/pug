@@ -56,6 +56,7 @@ type counter interface {
 	CountDimensions(ctx context.Context, projectID string, req *insightsv1.QueryRequest, series *insights.SeriesValue, selected insights.TimeWindow, baseline, apart []insights.TimeWindow, moved, largest int, whole insights.ValueCount, now time.Time) (insights.ValueCount, []insights.DimensionCounts, error)
 	Total(ctx context.Context, projectID string, req *insightsv1.QueryRequest, window insights.TimeWindow, now time.Time) (value float64, ok bool, err error)
 	DailyCounts(ctx context.Context, projectID, kind string, span insights.TimeWindow) ([]insights.DayCount, error)
+	UsualOfWindow(ctx context.Context, projectID string, req *insightsv1.QueryRequest, series *insights.SeriesValue, window insights.TimeWindow, now time.Time) (low, high float64, ok bool, err error)
 	NewestEvent(ctx context.Context, projectID string, now time.Time) (time.Time, bool, error)
 }
 
@@ -89,7 +90,7 @@ func NewService(x *insights.Executor, notes *annotations.Service, reader *releas
 // too; and for a note, with annotations.ErrNotFound, or with a *NoteError when there is nothing to
 // compare. The finding names the new versions that went out near the window too.
 func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *findingsv1.ExplainRequest, now time.Time) (*findingsv1.Finding, error) {
-	finding, err := s.Count(ctx, projectID, timezone, req, now, shownValues)
+	finding, err := s.count(ctx, projectID, timezone, req, now, shownValues, true)
 	if err != nil {
 		return nil, err
 	}
@@ -102,10 +103,16 @@ func (s *Service) Explain(ctx context.Context, projectID, timezone string, req *
 	return finding, nil
 }
 
-// Count is Explain without the new versions, for a caller that says how many values each property
-// lists. With 0 it leaves out the read of which values moved, the one that takes longest, so the
+// Count is Explain without the new versions and without the range that the chart draws, for a caller
+// that says how many values each property lists. What is usual goes by the weeks that count, always.
+// With 0 values it leaves out the read of which ones moved, the one that takes longest, so the
 // finding has no dimensions and no lead.
 func (s *Service) Count(ctx context.Context, projectID, timezone string, req *findingsv1.ExplainRequest, now time.Time, values int) (*findingsv1.Finding, error) {
+	return s.count(ctx, projectID, timezone, req, now, values, false)
+}
+
+// count is Count, or Explain without the new versions when what is usual goes byChart.
+func (s *Service) count(ctx context.Context, projectID, timezone string, req *findingsv1.ExplainRequest, now time.Time, values int, byChart bool) (*findingsv1.Finding, error) {
 	loc, err := location(ctx, projectID, timezone)
 	if err != nil {
 		return nil, fmt.Errorf("explain: %w", err)
@@ -154,11 +161,19 @@ func (s *Service) Count(ctx context.Context, projectID, timezone string, req *fi
 	var notes []*annotationsv1.Annotation
 	var newest time.Time
 	var anyEvent bool
+	var low, high float64
+	var drawn bool // whether the chart's usual range is read, and it has one there
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.Go(func() (err error) {
 		counts, err = s.counts.CountWindows(egCtx, projectID, chart, series, windows, now)
 		return err
 	})
+	if byChart {
+		eg.Go(func() (err error) {
+			low, high, drawn, err = s.counts.UsualOfWindow(egCtx, projectID, chart, series, window, now)
+			return err
+		})
+	}
 	eg.Go(func() (err error) {
 		since, notes, err = s.history(egCtx, projectID, req.GetSpec().GetEvents()[0].GetEvent().GetKind(), window, weeks)
 		return err
@@ -202,7 +217,17 @@ func (s *Service) Count(ctx context.Context, projectID, timezone string, req *fi
 
 	people := req.GetSpec().GetEvents()[0].GetAggregation() == insightsv1.AggregationType_AGGREGATION_TYPE_UNIQUE_USERS
 	all := whole{total, len(kept), charted, people}
-	observed := all.observe(dims, keptCounts)
+	observed := all.observe(dims)
+	if len(kept) > 0 {
+		usual := usualBeside(keptCounts)
+		if drawn {
+			usual = usualCounts{int64(low), int64(high)}
+		}
+		observed.SetUsualLow(usual.low)
+		observed.SetUsualHigh(usual.high)
+		fell := observed.GetChange() < 0 && !req.HasSeries() && countsVisitors(req.GetSpec()) && fallNoted(notes, window)
+		observed.SetUsual(usual.hold(all.total.Count) && !fell)
+	}
 	near, listed := nearby(notes, window)
 	finding := findingsv1.Finding_builder{
 		Spec:        req.GetSpec(),
@@ -232,6 +257,18 @@ func (s *Service) Count(ctx context.Context, projectID, timezone string, req *fi
 		finding.NewestEventTime = timestamppb.New(newest)
 	}
 	return finding.Build(), nil
+}
+
+// countsVisitors reports whether a chart, all its series together, counts all of the project's visitors, as pug's notes that they
+// fell do.
+func countsVisitors(spec *insightsv1.InsightQuerySpec) bool {
+	if spec.HasSession() || len(spec.GetFilterGroups()) > 0 {
+		return false
+	}
+	e := spec.GetEvents()[0]
+	kind := e.GetEvent().GetKind()
+	return (kind == "page_view" || kind == "screen_view") && len(e.GetEvent().GetFilters()) == 0 &&
+		e.GetAggregation() == insightsv1.AggregationType_AGGREGATION_TYPE_UNIQUE_USERS
 }
 
 // location returns the time zone of a project, UTC when timezone is empty.
@@ -300,7 +337,8 @@ func (w whole) valueChange(v insights.ValueCount) *findingsv1.ValueChange {
 	return out.Build()
 }
 
-func (w whole) observe(dims []insights.DimensionCounts, kept []int64) *findingsv1.Observed {
+// observe says all that the counts show but what is usual.
+func (w whole) observe(dims []insights.DimensionCounts) *findingsv1.Observed {
 	out := findingsv1.Observed_builder{
 		Baseline: proto.Float64(w.baseline(w.total.Baseline)),
 		Change:   proto.Float64(w.change(w.total)),
@@ -308,9 +346,6 @@ func (w whole) observe(dims []insights.DimensionCounts, kept []int64) *findingsv
 	out.EventCount, out.UserCount = w.fields(w.total.Count)
 	if w.total.Baseline > 0 {
 		out.ChangeRatio = proto.Float64(w.change(w.total) / w.baseline(w.total.Baseline))
-	}
-	if len(kept) > 0 {
-		out.Usual = proto.Bool(Usual(w.total.Count, kept))
 	}
 
 	// A property no event has says nothing.

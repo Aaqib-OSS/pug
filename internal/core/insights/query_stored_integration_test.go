@@ -83,6 +83,7 @@ func everyInsight() map[string]*insightsv1.InsightQuerySpec {
 		insightsv1.InsightType_INSIGHT_TYPE_USUAL_RANGE:  insightsv1.InsightQuerySpec_builder{Events: eventQueries("view")}.Build(),
 		insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN:    insightsv1.InsightQuerySpec_builder{Events: eventQueries("view")}.Build(),
 		insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR: insightsv1.InsightQuerySpec_builder{Events: eventQueries("view")}.Build(),
+		insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST: insightsv1.InsightQuerySpec_builder{Events: eventQueries("view")}.Build(),
 	}
 	spent := eventQueries("view", "buy")
 	spent[1].SetAggregation(insightsv1.AggregationType_AGGREGATION_TYPE_SUM)
@@ -95,6 +96,9 @@ func everyInsight() map[string]*insightsv1.InsightQuerySpec {
 		"a funnel by try": insightsv1.InsightQuerySpec_builder{
 			InsightType: insightsv1.InsightType_INSIGHT_TYPE_FUNNEL.Enum(), Events: eventQueries("view", "buy"),
 			SameProperties: []string{"$country"}, IncludeStepTiming: proto.Bool(true),
+		}.Build(),
+		"a funnel over time": insightsv1.InsightQuerySpec_builder{
+			InsightType: insightsv1.InsightType_INSIGHT_TYPE_FUNNEL.Enum(), Events: eventQueries("view", "buy"), IncludePoints: proto.Bool(true),
 		}.Build(),
 		"nested totals": insightsv1.InsightQuerySpec_builder{
 			InsightType: insightsv1.InsightType_INSIGHT_TYPE_TRENDS.Enum(), Events: eventQueries("view"),
@@ -244,6 +248,10 @@ func TestIntegration_ARefreshDropsACopiedEvent(t *testing.T) {
 func TestIntegration_ARunAfterAnErasureReadsNoCachedResult(t *testing.T) {
 	svc, conn := newStoredOnClickHouse(t)
 	ctx, mark := t.Context(), uuid.NewString()
+	// Every package's tests share the server, whose cache takes in nothing new while it holds 1,024 results.
+	if err := conn.Exec(ctx, "SYSTEM DROP QUERY CACHE"); err != nil {
+		t.Fatal(err)
+	}
 	svc.executor = marked(svc.executor, mark)
 	ask := func() float64 {
 		t.Helper()

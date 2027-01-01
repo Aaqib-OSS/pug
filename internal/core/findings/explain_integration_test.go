@@ -92,10 +92,8 @@ func (c chart) bars(ctx context.Context, t *testing.T, x *insights.Executor, pro
 	return out
 }
 
-// barsOf draws the chart over one window, a single bucket of it, broken down by property: how many
-// people each value has there, or with series each of that $os value's people.
-func (c chart) barsOf(ctx context.Context, t *testing.T, x *insights.Executor, project, property string, series *string, window *commonv1.TimeRange, now time.Time) map[string]int64 {
-	t.Helper()
+// of returns the trends chart over one window, a single bucket of it, and with series only of that $os value.
+func (c chart) of(series *string, window *commonv1.TimeRange) chart {
 	c.total, c.from, c.to = false, window.GetFrom().AsTime(), window.GetTo().AsTime()
 	if series != nil {
 		f := commonv1.PropertyFilter_builder{Property: proto.String("$os"), Operator: commonv1.FilterOperator_FILTER_OPERATOR_EQUALS.Enum(), Value: series}
@@ -104,8 +102,33 @@ func (c chart) barsOf(ctx context.Context, t *testing.T, x *insights.Executor, p
 		}
 		c.filter = f.Build()
 	}
+	return c
+}
+
+// usual returns the ends of the usual range that the chart draws, one for each bucket.
+func (c chart) usual(ctx context.Context, t *testing.T, x *insights.Executor, project string, now time.Time) (ranges [][2]int64) {
+	t.Helper()
+	spec := c.spec("")
+	spec.SetIncludeUsualRange(true)
+	resp, err := insights.ExecuteQuery(ctx, x, project, insightsv1.QueryRequest_builder{
+		Spec: spec, Granularity: c.granularity.Enum(), Timezone: &c.tz,
+		TimeRange: commonv1.TimeRange_builder{From: timestamppb.New(c.from), To: timestamppb.New(c.to)}.Build(),
+	}.Build(), now)
+	if err != nil || resp.GetTrends().GetUsualRange().GetFailed() {
+		t.Fatalf("draw the chart's usual range: %v, %v", resp.GetTrends().GetUsualRange(), err)
+	}
+	for _, p := range resp.GetTrends().GetUsualRange().GetPoints() {
+		ranges = append(ranges, [2]int64{int64(p.GetLow()), int64(p.GetHigh())})
+	}
+	return ranges
+}
+
+// barsOf draws the chart over one window, a single bucket of it, broken down by property: how many
+// people each value has there, or with series each of that $os value's people.
+func (c chart) barsOf(ctx context.Context, t *testing.T, x *insights.Executor, project, property string, series *string, window *commonv1.TimeRange, now time.Time) map[string]int64 {
+	t.Helper()
 	out := map[string]int64{}
-	for value, points := range c.bars(ctx, t, x, project, property, now) {
+	for value, points := range c.of(series, window).bars(ctx, t, x, project, property, now) {
 		if len(points) != 1 {
 			t.Fatalf("%s by %s has %d buckets, want 1", value, property, len(points))
 		}
@@ -132,9 +155,10 @@ func (c chart) explain(ctx context.Context, t *testing.T, x *insights.Executor, 
 	return got
 }
 
-// A finding's count is the bar it explains, and its windows are the bars of the weeks before, of
-// events and of people, whatever the zone, the rollups, the settings and the filters. Every
-// property's values make up the same count of events, and each value's people are its bar.
+// A finding's count is the bar it explains, its windows are the bars of the weeks before, and its usual
+// range is the one the chart draws there, of events and of people, whatever the zone, the rollups, the
+// settings and the filters. Every property's values make up the same count of events, and each value's
+// people are its bar.
 func TestIntegration_FindingEqualsItsChart(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -144,6 +168,7 @@ func TestIntegration_FindingEqualsItsChart(t *testing.T) {
 	const (
 		hour = insightsv1.Granularity_GRANULARITY_HOUR
 		day  = insightsv1.Granularity_GRANULARITY_DAY
+		week = insightsv1.Granularity_GRANULARITY_WEEK
 	)
 	now := time.Date(2026, 12, 15, 12, 20, 0, 0, time.UTC)
 
@@ -228,6 +253,7 @@ func TestIntegration_FindingEqualsItsChart(t *testing.T) {
 		{name: "iOS on that day", rollup: true, chart: whole("", day), series: proto.String("iOS"), from: local("", 10, 0), to: local("", 11, 0), weeks: true, gap: true},
 		{name: "iOS on that day in Kathmandu, from events", rollup: true, chart: whole("Asia/Kathmandu", day), series: proto.String("iOS"), from: local("Asia/Kathmandu", 10, 0), to: local("Asia/Kathmandu", 11, 0), weeks: true},
 		{name: "the sign-ups without an OS", rollup: true, chart: whole("", day), series: proto.String(""), from: local("", 14, 0), to: local("", 15, 0), weeks: true},
+		{name: "a week from Monday", rollup: true, chart: chart{granularity: week, from: local("", 7, 0).AddDate(0, 0, -28), to: local("", 14, 0)}, from: local("", 7, 0), to: local("", 14, 0), weeks: true},
 		{name: "a day on the daily rollup", chart: whole("", day), from: local("", 14, 0), to: local("", 15, 0), weeks: true},
 		{name: "a day without a rollup", chart: whole("Asia/Kolkata", day), from: local("Asia/Kolkata", 14, 0), to: local("Asia/Kolkata", 15, 0), weeks: true},
 	} {
@@ -272,6 +298,14 @@ func TestIntegration_FindingEqualsItsChart(t *testing.T) {
 				}
 				if math.Abs(o.GetBaseline()-sum/kept) > 1e-9 {
 					t.Errorf("baseline %v, want the windows' mean %v", o.GetBaseline(), sum/kept)
+				}
+				low, high := o.GetUsualLow(), o.GetUsualHigh()
+				drawn := c.of(tc.series, got.GetTimeRange()).usual(ctx, t, x, "proj", now)
+				if over := !tc.to.After(now); over && !slices.Equal(drawn, [][2]int64{{low, high}}) || !over && len(drawn) > 0 {
+					t.Errorf("usual from %d to %d, and the chart draws %v", low, high, drawn)
+				}
+				if o.GetUsual() != (low <= count && count <= high) || !o.HasUsual() || high == 0 {
+					t.Errorf("%d is usual: %v, going by %d to %d", count, o.GetUsual(), low, high)
 				}
 				if len(o.GetDimensions()) < 3 {
 					t.Errorf("%d dimensions: %v", len(o.GetDimensions()), o.GetDimensions())
@@ -615,6 +649,76 @@ func TestIntegration_CompareAgreesWithExplain(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Where the time that a note is about is one bar of a chart, the comparison and Explain go by the range that the chart draws
+	// there. Two days aren't one, and neither is the week after a note on a Sunday.
+	monday := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	sessions := proto.CloneOf(bounceRate)
+	sessions.SetInsightType(insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION) // as one number, which goes by the same range
+	sessions.GetSession().SetMetric(insightsv1.SessionMetric_SESSION_METRIC_SESSIONS)
+	for _, about := range []struct {
+		name       string
+		start, end time.Time              // no end for a moment, which is about the week after it
+		bar        insightsv1.Granularity // unspecified where there is none
+	}{
+		{"a day", monday.AddDate(0, 0, 7), monday.AddDate(0, 0, 8), insightsv1.Granularity_GRANULARITY_DAY},
+		{"two days", monday.AddDate(0, 0, 7), monday.AddDate(0, 0, 9), insightsv1.Granularity_GRANULARITY_UNSPECIFIED},
+		{"the week after a Monday begins", monday, time.Time{}, insightsv1.Granularity_GRANULARITY_WEEK},
+		{"the week after a Sunday begins", monday.AddDate(0, 0, -1), time.Time{}, insightsv1.Granularity_GRANULARITY_UNSPECIFIED},
+	} {
+		isBar := about.bar != insightsv1.Granularity_GRANULARITY_UNSPECIFIED
+		fair, err := notes.Create(ctx, project, author, annotations.PersonNote{
+			Text: "Fair", Start: about.start, End: about.end, Category: commonannotationsv1.Category_CATEGORY_OTHER,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, on := range []bool{true, false} {
+			for name, chart := range map[string]*insightsv1.InsightQuerySpec{"visitors": visitors, "sessions": sessions} {
+				t.Run(fmt.Sprintf("%s/rollup=%v/%s", about.name, on, name), func(t *testing.T) {
+					x := insights.NewExecutor(ch.Conn, insights.WithRollup30m(on))
+					service := findings.NewService(x, notes, nil)
+					resp, err := service.Compare(ctx, project, "", annotationsv1.CompareRequest_builder{Id: proto.String(fair.GetId()), ChartQuery: chart}.Build(), now)
+					if err != nil {
+						t.Fatalf("compare: %v", err)
+					}
+					got := resp.GetComparison()
+					if !got.HasUsual() || got.HasUsualLow() != isBar || got.HasUsualHigh() != isBar {
+						t.Fatalf("usual %t, from %v to %v", got.GetUsual(), got.GetUsualLow(), got.GetUsualHigh())
+					}
+					if name == "visitors" {
+						explained, err := service.Explain(ctx, project, "", findingsv1.ExplainRequest_builder{AnnotationId: proto.String(fair.GetId()), Spec: chart}.Build(), now)
+						if err != nil {
+							t.Fatalf("explain: %v", err)
+						}
+						if o := explained.GetObserved(); got.GetUsual() != o.GetUsual() || isBar && (int64(got.GetUsualLow()) != o.GetUsualLow() || int64(got.GetUsualHigh()) != o.GetUsualHigh()) {
+							t.Errorf("usual %t, from %v to %v; Explain says %t, from %d to %d", got.GetUsual(), got.GetUsualLow(), got.GetUsualHigh(), o.GetUsual(), o.GetUsualLow(), o.GetUsualHigh())
+						}
+					}
+					if !isBar {
+						return
+					}
+					drawn := proto.CloneOf(chart)
+					drawn.SetInsightType(insightsv1.InsightType_INSIGHT_TYPE_TRENDS)
+					drawn.SetIncludeUsualRange(true)
+					bar := got.GetAfter().GetTimeRange()
+					days := int(bar.GetTo().AsTime().Sub(about.start).Hours() / 24)
+					answer, err := insights.ExecuteQuery(ctx, x, project, insightsv1.QueryRequest_builder{
+						Spec: drawn, Granularity: about.bar.Enum(),
+						TimeRange: commonv1.TimeRange_builder{From: timestamppb.New(about.start.AddDate(0, 0, -6*days)), To: bar.GetTo()}.Build(),
+					}.Build(), now)
+					if err != nil {
+						t.Fatalf("query: %v", err)
+					}
+					points := answer.GetTrends().GetUsualRange().GetPoints()
+					last := points[max(len(points)-1, 0):]
+					if len(last) == 0 || !last[0].GetTime().AsTime().Equal(about.start) || got.GetUsualLow() != last[0].GetLow() || got.GetUsualHigh() != last[0].GetHigh() {
+						t.Errorf("usual from %v to %v, and the chart draws %v", got.GetUsualLow(), got.GetUsualHigh(), points)
+					}
+				})
+			}
+		}
 	}
 }
 

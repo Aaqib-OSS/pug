@@ -102,6 +102,10 @@ type WorkerConfig struct {
 	// with positive entries, which they validate.
 	BackOff    []time.Duration
 	DLQSubject string
+	// CheckStore returns an error while the store takes no writes, given what a try failed
+	// with. The worker then holds its messages, fetches no more, and tries them again once
+	// the store is back, in the same delivery. Unset, every failed try counts.
+	CheckStore func(ctx context.Context, err error) error
 }
 
 type Worker interface {
@@ -130,7 +134,7 @@ const (
 
 // defaultBackOff returns the redelivery-delay schedule used when
 // WorkerConfig.BackOff is unset. It spaces retries out so a transient downstream
-// outage (e.g. a brief ClickHouse or Postgres blip) is ridden out across attempts
+// outage that no CheckStore waits out is ridden out across attempts
 // instead of burning every delivery in a tight loop and dead-lettering recoverable
 // messages. It returns a fresh slice on each call, so each worker owns its copy
 // and there is no shared mutable package state to guard. The four intervals are
@@ -147,11 +151,21 @@ func defaultBackOff() []time.Duration {
 	}
 }
 
+// How often a waiting worker asks whether its store is back, how long one answer may take,
+// and how often it says that it still waits.
+const (
+	storePoll         = 5 * time.Second
+	storeCheckTimeout = 5 * time.Second
+	storeDownLogEvery = time.Minute
+)
+
 type natsWorker struct {
 	config         WorkerConfig
 	processor      MessageProcessor
 	batchProcessor BatchProcessor
 	shutdownGrace  time.Duration
+	storePoll      time.Duration
+	storeDownLog   atomic.Int64 // Unix time of the last "store is down" line, 0 while it is up
 	consumer       jetstream.Consumer
 	js             jetstream.JetStream
 	// connected reports whether the underlying NATS connection is live; it backs
@@ -175,6 +189,7 @@ func NewWorker(config WorkerConfig, processor MessageProcessor, client *NATSClie
 	return &natsWorker{
 		config:    config,
 		processor: processor,
+		storePoll: storePoll,
 		js:        client.GetJetStream(),
 		connected: client.IsConnected,
 	}, nil
@@ -198,15 +213,17 @@ func NewBatchWorker(config WorkerConfig, processor BatchProcessor, client *NATSC
 	if config.BatchSize <= 0 || config.BatchBytes <= 0 || config.BatchWait <= 0 {
 		return nil, errors.New("nats: a batch worker needs a positive BatchSize, BatchBytes and BatchWait")
 	}
-	// A batch's first message waits out the fetch before its processing starts.
-	if config.BatchWait+config.ProcessingTimeout >= config.AckWait {
-		return nil, fmt.Errorf("nats: BatchWait %s plus ProcessingTimeout %s must stay under AckWait %s",
+	// A batch's first message waits out the fetch before its processing starts, and before
+	// hold's first tick.
+	if config.BatchWait+max(config.ProcessingTimeout, config.AckWait/3) >= config.AckWait {
+		return nil, fmt.Errorf("nats: BatchWait %s plus the longer of ProcessingTimeout %s and a third of AckWait must stay under AckWait %s",
 			config.BatchWait, config.ProcessingTimeout, config.AckWait)
 	}
 	return &natsWorker{
 		config:         config,
 		batchProcessor: processor,
 		shutdownGrace:  batchShutdownGrace,
+		storePoll:      storePoll,
 		js:             client.GetJetStream(),
 		connected:      client.IsConnected,
 		maxPayload:     client.MaxPayload,
@@ -342,7 +359,12 @@ func (w *natsWorker) processMessages(ctx context.Context) {
 }
 
 func (w *natsWorker) runMessageLoop(ctx context.Context) {
-	msgs, err := w.consumer.Messages()
+	var opts []jetstream.PullMessagesOpt
+	if w.config.CheckStore != nil {
+		// Messages buffered behind one that waits would run out of deliveries.
+		opts = append(opts, jetstream.PullMaxMessages(1))
+	}
+	msgs, err := w.consumer.Messages(opts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "failed to start message iterator",
 			slog.String("stream", w.config.StreamName),
@@ -402,18 +424,103 @@ type delivery struct {
 	meta         *jetstream.MsgMetadata
 	metaOK       bool
 	numDelivered uint64
+	err          error // of the last try
 }
 
 // handleMessage processes a single message with OTel span tracking. Extracted
-// from the message loop so that defer correctly scopes cancel() and span.End()
-// to each message, preventing resource leaks on panics.
+// from the message loop so that defer correctly scopes span.End() to each
+// message, preventing resource leaks on panics.
 func (w *natsWorker) handleMessage(ctx context.Context, msg jetstream.Msg) {
-	procCtx, cancel := context.WithTimeout(ctx, w.config.ProcessingTimeout)
-	defer cancel()
+	defer w.hold(ctx, msg)()
 
-	procCtx, d := w.begin(procCtx, msg)
+	ctx, d := w.begin(ctx, msg)
 	defer d.span.End()
-	w.settle(procCtx, d, w.processor(procCtx, msg))
+	d.err = w.process(ctx, msg)
+	if w.waitForStore(ctx, d.err) {
+		d.err = w.process(ctx, msg)
+	}
+	w.settle(ctx, d)
+}
+
+func (w *natsWorker) process(ctx context.Context, msg jetstream.Msg) error {
+	ctx, cancel := context.WithTimeout(ctx, w.config.ProcessingTimeout)
+	defer cancel()
+	return w.processor(ctx, msg)
+}
+
+// hold keeps NATS from delivering msgs again until release is called, since tries and a wait
+// between them can outlast AckWait.
+func (w *natsWorker) hold(ctx context.Context, msgs ...jetstream.Msg) (release context.CancelFunc) {
+	ctx, release = context.WithCancel(ctx)
+	if w.config.CheckStore == nil {
+		return release
+	}
+	go func() {
+		tick := time.NewTicker(w.config.AckWait / 3)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				for _, msg := range msgs {
+					_ = msg.InProgress() // fails once msg is settled
+				}
+			}
+		}
+	}()
+	return release
+}
+
+// waitForStore reports whether to make a try that failed with err again: the store was down,
+// and is back. Ask once per delivery, or a message that takes the store down each time it is
+// tried never runs out of tries.
+func (w *natsWorker) waitForStore(ctx context.Context, err error) bool {
+	if w.config.CheckStore == nil || err == nil || IsPermanentError(err) {
+		return false
+	}
+	for waited := false; ; waited = true {
+		down := w.checkStore(ctx, err)
+		if ctx.Err() != nil {
+			return false
+		}
+		if down == nil {
+			if waited && w.storeDownLog.Swap(0) != 0 {
+				slog.InfoContext(ctx, "store is back",
+					slog.String("stream", w.config.StreamName),
+					slog.String("consumer", w.config.ConsumerName))
+			}
+			return waited
+		}
+		last := w.storeDownLog.Load()
+		if time.Since(time.Unix(last, 0)) >= storeDownLogEvery && w.storeDownLog.CompareAndSwap(last, time.Now().Unix()) {
+			slog.ErrorContext(ctx, "store is down, holding messages until it is back",
+				slog.String("stream", w.config.StreamName),
+				slog.String("consumer", w.config.ConsumerName),
+				slogx.Error(down))
+			telemetry.RecordError(ctx, down)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(w.storePoll):
+		}
+	}
+}
+
+// checkStore gives up at its timeout even when the driver doesn't: clickhouse-go dials without
+// looking at its context, so a ping of a host that is off takes 30s.
+func (w *natsWorker) checkStore(ctx context.Context, err error) error {
+	ctx, cancel := context.WithTimeout(ctx, storeCheckTimeout)
+	defer cancel()
+	answer := make(chan error, 1)
+	go func() { answer <- w.config.CheckStore(ctx, err) }()
+	select {
+	case down := <-answer:
+		return down
+	case <-ctx.Done():
+		return fmt.Errorf("no answer in %s: %w", storeCheckTimeout, ctx.Err())
+	}
 }
 
 // begin starts a message's consumer span under the trace its publisher sent.
@@ -444,10 +551,10 @@ func (w *natsWorker) begin(ctx context.Context, msg jetstream.Msg) (context.Cont
 	return ctx, d
 }
 
-// settle acks, naks or dead-letters a message by its processing error; ctx carries the
+// settle acks, naks or dead-letters a message by its last try's error; ctx carries the
 // message's span.
-func (w *natsWorker) settle(ctx context.Context, d *delivery, err error) {
-	msg := d.msg
+func (w *natsWorker) settle(ctx context.Context, d *delivery) {
+	msg, err := d.msg, d.err
 
 	// processor logs+records its own errors per the log-at-source convention.
 	// The wrapper logs the disposition (term/nak/ack/DLQ) it decided on plus
@@ -460,6 +567,7 @@ func (w *natsWorker) settle(ctx context.Context, d *delivery, err error) {
 		slog.ErrorContext(ctx, "terminating poison message",
 			slog.String("stream", w.config.StreamName),
 			slog.String("consumer", w.config.ConsumerName),
+			streamSequence(d.meta),
 			slogx.Error(err)) // puglint:exempt — disposition log; the processor recorded the cause
 		dlqCtx, dlqCancel := dlqContext(ctx)
 		published := w.publishToDLQ(dlqCtx, msg, d.meta, err)
@@ -469,7 +577,8 @@ func (w *natsWorker) settle(ctx context.Context, d *delivery, err error) {
 			slog.ErrorContext(ctx, "DLQ publish failed for permanent error, terminating to avoid wasting retries",
 				slog.String("stream", w.config.StreamName),
 				slog.String("consumer", w.config.ConsumerName),
-				slog.String("subject", msg.Subject()))
+				slog.String("subject", msg.Subject()),
+				streamSequence(d.meta))
 		}
 		if termErr := msg.Term(); termErr != nil {
 			slog.ErrorContext(ctx, "failed to terminate message",
@@ -481,6 +590,7 @@ func (w *natsWorker) settle(ctx context.Context, d *delivery, err error) {
 		slog.ErrorContext(ctx, "message processing failed",
 			slog.String("stream", w.config.StreamName),
 			slog.String("consumer", w.config.ConsumerName),
+			streamSequence(d.meta),
 			slogx.Error(err)) // puglint:exempt — disposition log; the processor recorded the cause
 
 		if w.isLastDelivery(d.numDelivered, d.metaOK) {
@@ -500,7 +610,8 @@ func (w *natsWorker) settle(ctx context.Context, d *delivery, err error) {
 				slog.ErrorContext(ctx, "DLQ publish failed on last delivery, terminating to avoid silent message loss",
 					slog.String("stream", w.config.StreamName),
 					slog.String("consumer", w.config.ConsumerName),
-					slog.String("subject", msg.Subject()))
+					slog.String("subject", msg.Subject()),
+					streamSequence(d.meta))
 			}
 			if termErr := msg.Term(); termErr != nil {
 				slog.ErrorContext(ctx, "failed to terminate message",
@@ -606,6 +717,8 @@ func (w *natsWorker) fetch(ctx context.Context) ([]jetstream.Msg, error) {
 // its last delivery, which gets a call of its own. A message whose data fails the whole
 // call then costs the others only retries, never a dead-letter.
 func (w *natsWorker) handleBatch(ctx context.Context, msgs []jetstream.Msg) {
+	defer w.hold(ctx, msgs...)()
+
 	var together []*delivery
 	var groups [][]*delivery
 	for _, msg := range msgs {
@@ -631,10 +744,32 @@ func (w *natsWorker) handleBatch(ctx context.Context, msgs []jetstream.Msg) {
 	_ = g.Wait()
 }
 
-// processGroup runs the batch processor over group and settles each message. A group of
-// one runs under its message's span, as handleMessage does; a larger one under a span of
-// its own, linked both ways with each message's.
+// processGroup runs the batch processor over group and settles each message. Only those
+// whose try failed wait for a store that is down.
 func (w *natsWorker) processGroup(ctx context.Context, group []*delivery) {
+	w.tryGroup(ctx, group)
+	if w.config.CheckStore != nil {
+		var done, failed []*delivery
+		for _, d := range group {
+			if d.err == nil || IsPermanentError(d.err) {
+				done = append(done, d)
+			} else {
+				failed = append(failed, d)
+			}
+		}
+		w.settleGroup(ctx, done)
+		if len(failed) > 0 && w.waitForStore(trace.ContextWithSpan(ctx, failed[0].span), failed[0].err) {
+			w.tryGroup(ctx, failed)
+		}
+		group = failed
+	}
+	w.settleGroup(ctx, group)
+}
+
+// tryGroup runs the batch processor over group once and notes each message's error. A group
+// of one runs under its message's span, as handleMessage does; a larger one under a span of
+// its own, linked both ways with each message's.
+func (w *natsWorker) tryGroup(ctx context.Context, group []*delivery) {
 	procCtx := trace.ContextWithSpan(ctx, group[0].span)
 	if len(group) > 1 {
 		links := make([]trace.Link, len(group))
@@ -666,18 +801,24 @@ func (w *natsWorker) processGroup(ctx context.Context, group []*delivery) {
 		telemetry.RecordError(procCtx, err)
 		errs = slices.Repeat([]error{err}, len(group))
 	}
+	for i, d := range group {
+		d.err = errs[i]
+	}
+}
+
+func (w *natsWorker) settleGroup(ctx context.Context, group []*delivery) {
 	// Dead-letters go last: each publish can take seconds, which would eat into the ack
 	// wait of a stored message settled after it.
 	for _, permanent := range []bool{false, true} {
-		for i, d := range group {
-			if IsPermanentError(errs[i]) != permanent {
+		for _, d := range group {
+			if IsPermanentError(d.err) != permanent {
 				continue
 			}
-			// The processor recorded the error on the batch span; mark the message's too.
-			if errs[i] != nil && len(group) > 1 {
-				d.span.SetStatus(codes.Error, errs[i].Error())
+			// The processor may have recorded the error on a batch span; mark the message's too.
+			if d.err != nil {
+				d.span.SetStatus(codes.Error, d.err.Error())
 			}
-			w.settle(trace.ContextWithSpan(ctx, d.span), d, errs[i])
+			w.settle(trace.ContextWithSpan(ctx, d.span), d)
 			d.span.End()
 		}
 	}
@@ -723,23 +864,24 @@ const (
 // DLQ outcome labels for the nats.dlq_messages_total metric.
 const (
 	outcomePublished = "published" // dead-letter landed safely
-	outcomeDropped   = "dropped"   // DLQ publish failed; the message was lost (Term'd)
+	outcomeDropped   = "dropped"   // DLQ publish failed; the message is Term'd and only in its own stream
 )
 
 // dlqMessageCounter counts every attempt to route a message to a DLQ.
 // outcome="published" is a dead-letter that safely landed; outcome="dropped" is
-// a message LOST because the DLQ publish itself failed (it is Term'd afterward).
-// Operators should alert on any outcome="dropped" — it is unrecoverable data loss.
+// one whose DLQ publish itself failed (it is Term'd afterward). Operators should
+// alert on any outcome="dropped": the message is only in its own stream then, and
+// lost once that drops it.
 var dlqMessageCounter metric.Int64Counter
 
 func init() {
 	meter := otel.Meter("github.com/pug-sh/pug/internal/deps/nats")
 	// Defensive: instrument creation on the global meter does not error in
 	// practice, but should it ever, panic rather than run on with a nil counter —
-	// this counter is the only machine signal for dropped (lost) dead-letters.
+	// this counter is the only machine signal for dropped dead-letters.
 	c, err := meter.Int64Counter(
 		"nats.dlq_messages_total",
-		metric.WithDescription("Messages routed to a DLQ; outcome=dropped means the DLQ publish failed and the message was lost."),
+		metric.WithDescription("Messages routed to a DLQ; outcome=dropped means the DLQ publish failed, so the message is only in its own stream, for as long as that keeps it."),
 	)
 	if err != nil {
 		panic("nats: failed to register nats.dlq_messages_total counter: " + err.Error())
@@ -748,9 +890,9 @@ func init() {
 }
 
 // outcomeLabel maps a DLQ publish result to its nats.dlq_messages_total outcome
-// label. A published dead-letter landed safely; a failed publish means the
-// message was lost (and is Term'd afterward) — the value operators alert on.
-// Inverting this mapping would make the data-loss alert fire on every success.
+// label. A published dead-letter landed safely; a failed publish means the DLQ has
+// no copy of the message (which is Term'd afterward), the value operators alert on.
+// Inverting this mapping would make that alert fire on every success.
 func outcomeLabel(published bool) string {
 	if published {
 		return outcomePublished
@@ -769,15 +911,13 @@ func recordDLQOutcome(ctx context.Context, stream, consumer, disposition string,
 	))
 }
 
-// dlqContext returns a context for the DLQ publish that is decoupled from the
-// per-message processing deadline. A message that fails *because* it exhausted
-// its ProcessingTimeout arrives with procCtx already cancelled; publishing the
-// DLQ copy on that dead context would fail and force a Term() that silently
-// drops the very message we most want to capture. WithoutCancel keeps the trace
-// context (so the DLQ producer span links to the consumer span) while shedding
-// the expired deadline; a fresh short timeout bounds the publish.
-func dlqContext(procCtx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(procCtx), dlqPublishTimeout)
+// dlqContext returns a context for the DLQ publish that a shutdown doesn't cancel:
+// on a dead one the publish would fail and force a Term() that silently drops the
+// very message we most want to capture. WithoutCancel keeps the trace context (so
+// the DLQ producer span links to the consumer span); a fresh short timeout bounds
+// the publish.
+func dlqContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), dlqPublishTimeout)
 }
 
 func (w *natsWorker) publishToDLQ(ctx context.Context, msg jetstream.Msg, meta *jetstream.MsgMetadata, processingErr error) bool {
@@ -820,6 +960,7 @@ func (w *natsWorker) publishToDLQ(ctx context.Context, msg jetstream.Msg, meta *
 		slog.ErrorContext(ctx, "failed to publish message to DLQ",
 			slog.String("stream", w.config.StreamName),
 			slog.String("dlq_subject", w.config.DLQSubject),
+			streamSequence(meta),
 			slogx.Error(err))
 		telemetry.RecordError(ctx, err)
 		return false
@@ -828,8 +969,19 @@ func (w *natsWorker) publishToDLQ(ctx context.Context, msg jetstream.Msg, meta *
 	slog.WarnContext(ctx, "message sent to DLQ",
 		slog.String("stream", w.config.StreamName),
 		slog.String("subject", msg.Subject()),
-		slog.String("dlq_subject", w.config.DLQSubject))
+		slog.String("dlq_subject", w.config.DLQSubject),
+		streamSequence(meta))
 	return true
+}
+
+// streamSequence is the message's number in its own stream, which finds it there. It is 0
+// when the metadata could not be read.
+func streamSequence(meta *jetstream.MsgMetadata) slog.Attr {
+	var seq uint64
+	if meta != nil {
+		seq = meta.Sequence.Stream
+	}
+	return slog.Uint64("stream_sequence", seq)
 }
 
 func (w *natsWorker) HealthCheck() (bool, error) {

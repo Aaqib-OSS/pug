@@ -8,12 +8,14 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/pug-sh/pug/internal/core/email/spec"
 	"github.com/pug-sh/pug/internal/core/email/templates"
 	"github.com/pug-sh/pug/internal/deps/telemetry"
+	emailworkerv1 "github.com/pug-sh/pug/internal/gen/proto/workers/email/v1"
 	"github.com/pug-sh/pug/internal/slogx"
 )
 
@@ -205,17 +207,41 @@ func (s *Service) SendWeekSummary(ctx context.Context, emailAddr string, a WeekS
 	return s.send(ctx, msg)
 }
 
-// sanitizeDisplay strips control characters, line breaks and direction marks and caps
-// length, so an attacker-set display name can't smuggle line breaks into text bodies,
-// turn around the text after it, or put weird characters into subjects.
-func sanitizeDisplay(s string) string {
-	const maxLen = 120
-	stripped := strings.Map(func(r rune) rune {
+// SendEndpointNews emails one person how a proxy on their project's own site, or a name on its domain, is doing, with times in
+// loc. Nobody unsubscribes from it, as from account email: it is about something that they set up, and tells them only when
+// that changes.
+func (s *Service) SendEndpointNews(ctx context.Context, p *emailworkerv1.EndpointNewsPayload, loc *time.Location, idempotencyKey string) error {
+	n := NewEndpointNews(p, loc, s.baseURL+"/p/"+url.PathEscape(p.GetProjectId())+"/settings/project")
+	htmlBody, text, err := s.renderer.EndpointNews(ctx, n)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to render email", slogx.Error(err),
+			slog.String("template", "endpoint_news"))
+		telemetry.RecordError(ctx, err)
+		return err
+	}
+	msg := s.baseMessage(idempotencyKey, p.GetEmail())
+	msg.Subject = n.Headline()
+	msg.TextBody = text
+	msg.HTMLBody = htmlBody
+	return s.send(ctx, msg)
+}
+
+// stripControls strips control characters, line breaks and direction marks, so an
+// attacker-set name can't smuggle line breaks into text bodies, turn around the text
+// after it, or put weird characters into subjects.
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
 		if (unicode.IsControl(r) && r != '\t') || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Bidi_Control) {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+// sanitizeDisplay does what stripControls does, and caps the length.
+func sanitizeDisplay(s string) string {
+	const maxLen = 120
+	stripped := stripControls(s)
 	if len(stripped) > maxLen {
 		// Back off to a rune boundary so a multi-byte rune straddling the cap
 		// isn't split into invalid UTF-8 (which would corrupt subjects/bodies).

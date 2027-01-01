@@ -66,6 +66,7 @@ func TestQuestionIsEverythingButTheAgeAndTheMinute(t *testing.T) {
 		"combine_kinds": func(r *insightsv1.QueryRequest) { r.GetSpec().GetEvents()[0].SetCombineKinds(true) },
 		"nesting":       func(r *insightsv1.QueryRequest) { r.GetSpec().SetNestBreakdowns(true) },
 		"try":           func(r *insightsv1.QueryRequest) { r.GetSpec().SetSameProperties([]string{"attempt_id"}) },
+		"points":        func(r *insightsv1.QueryRequest) { r.GetSpec().SetIncludePoints(true) },
 		"usual range":   func(r *insightsv1.QueryRequest) { r.GetSpec().SetIncludeUsualRange(true) },
 	} {
 		other := trends("view")
@@ -147,6 +148,7 @@ func TestPersonalAnswers(t *testing.T) {
 	for _, typ := range []insightsv1.InsightType{
 		insightsv1.InsightType_INSIGHT_TYPE_TRENDS, insightsv1.InsightType_INSIGHT_TYPE_RETENTION,
 		insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN, insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR,
+		insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST,
 	} {
 		req.GetSpec().SetInsightType(typ)
 		if question(t, req).personal {

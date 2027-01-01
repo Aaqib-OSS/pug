@@ -75,9 +75,10 @@ the numbers of a chart and its link. `testdata/cases.json` there holds what the 
 in several time zones, at moments such as a month's end and a change of the clocks.
 
 - The first bar is a whole one: by the week, a range that starts on a Thursday is counted from the
-  Sunday before.
+  Monday before.
 - A range that outgrows its granularity gets the finest one that still fits, as this month by the
   hour does after two weeks.
+- New and lost needs whole days, so by the hour it gets days, as it does on a dashboard.
 - Weekday and hour, and a retention by 24-hour days, can have at most 365 days. A range that moves
   along and grows longer, as a year with a 29 February in it does, then starts at the first day that
   fits.

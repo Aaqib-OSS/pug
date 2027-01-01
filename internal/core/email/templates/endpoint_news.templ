@@ -1,0 +1,20 @@
+package templates
+
+templ Endpoint(b Brand, n EndpointNews) {
+	@Layout(b, english, n.Headline(), n.Paragraphs[0], n.Footer, "") {
+		@Heading() {
+			@ChartLink(n.Address, n.SettingsURL, " "+n.Happened)
+		}
+		for i, p := range n.Paragraphs {
+			@Paragraph() {
+				{ p }
+			}
+			if i == 0 && n.Record != "" {
+				<div class="chip record">
+					@ChartLink(n.Record, n.SettingsURL, "")
+				</div>
+			}
+		}
+		@Button(n.Button, n.SettingsURL)
+	}
+}

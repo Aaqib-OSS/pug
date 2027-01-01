@@ -218,7 +218,7 @@ func TestCheck_TakesWhatInsightsDraws(t *testing.T) {
 			{Events: []*insightsv1.EventQuery{insightsv1.EventQuery_builder{Aggregation: insightsv1.AggregationType_AGGREGATION_TYPE_TOTAL.Enum(), CombineKinds: proto.Bool(true)}.Build()}},
 		},
 		insightsv1.InsightType_INSIGHT_TYPE_SEGMENTATION: {{Events: one}},
-		insightsv1.InsightType_INSIGHT_TYPE_FUNNEL:       {{Events: two}, {Events: two, SameProperties: []string{"attempt_id"}}},
+		insightsv1.InsightType_INSIGHT_TYPE_FUNNEL:       {{Events: two}, {Events: two, SameProperties: []string{"attempt_id"}}, {Events: two, IncludePoints: proto.Bool(true)}},
 		insightsv1.InsightType_INSIGHT_TYPE_RETENTION: {
 			{Events: two},
 			{Events: two, RetentionRollingDays: proto.Bool(true)},
@@ -234,6 +234,7 @@ func TestCheck_TakesWhatInsightsDraws(t *testing.T) {
 		insightsv1.InsightType_INSIGHT_TYPE_MAP:          {{Map: &insightsv1.MapQuery{}}},
 		insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN:    {{Events: one}},
 		insightsv1.InsightType_INSIGHT_TYPE_WEEKDAY_HOUR: {{Events: one}},
+		insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST: {{Events: one}},
 		// No tile can hold these, so the rules of CreateRequest refuse them.
 		insightsv1.InsightType_INSIGHT_TYPE_SESSION_STATS: nil,
 		insightsv1.InsightType_INSIGHT_TYPE_USUAL_RANGE:   nil,

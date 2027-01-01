@@ -24,11 +24,12 @@ func buildListEvent(c *profilesv1.ProfileListEventCondition, projectID string) (
 	if err != nil {
 		return nil, err
 	}
-	event := &coreprofiles.ListEvent{
-		Where: where,
-		From:  c.GetTimeRange().GetFrom().AsTime(),
-		To:    c.GetTimeRange().GetTo().AsTime(),
+	dates := chq.Span{From: c.GetTimeRange().GetFrom().AsTime(), To: c.GetTimeRange().GetTo().AsTime()}
+	filters, err := chq.EventFilters(c.GetPropertyFilters(), projectID, "", dates)
+	if err != nil {
+		return nil, err
 	}
+	event := &coreprofiles.ListEvent{Where: chq.And(where, filters), From: dates.From, To: dates.To}
 	if c.HasMeasure() {
 		aggregation, err := listEventAggregation(c.GetMeasure().GetAggregation())
 		if err != nil {
@@ -54,27 +55,37 @@ func listEventAggregation(a profilesv1.ProfileListEventAggregation) (coreprofile
 	}
 }
 
-// checkEventListSize refuses a list by event whose filters are larger than an
-// insight's spec may be, since ClickHouse wouldn't parse its query. It measures
-// only what the query holds, so every page of a list is admitted alike.
-func checkEventListSize(req *profilesv1.ListRequest) error {
-	if !req.HasEventCondition() {
+// checkConditionSize refuses a list by event, funnel or path whose filters are
+// larger than an insight's spec may be, since ClickHouse wouldn't parse its
+// query. It measures only what the query holds, so every page of a list is
+// admitted alike.
+func checkConditionSize(req *profilesv1.ListRequest) error {
+	if !req.HasEventCondition() && !req.HasFunnelCondition() && !req.HasPathCondition() {
 		return nil
 	}
 	return coreinsights.CheckSpecSize(profilesv1.ListRequest_builder{
-		EventCondition: req.GetEventCondition(), FilterGroups: req.GetFilterGroups(),
+		EventCondition: req.GetEventCondition(), FunnelCondition: req.GetFunnelCondition(), PathCondition: req.GetPathCondition(),
+		FilterGroups: req.GetFilterGroups(),
 	}.Build())
 }
 
-// eventDigest names a request's event condition in its page tokens, and is
-// empty without one. A digest says whether the next request asks for the same
-// list and keeps the condition's filter values, which can be personal data, out
-// of the token.
-func eventDigest(c *profilesv1.ProfileListEventCondition) (string, error) {
-	if c == nil {
+// conditionDigest names a request's event, funnel or path condition in its page
+// tokens, and is empty without one. A digest says whether the next request asks
+// for the same list and keeps the condition's filter values, which can be
+// personal data, out of the token.
+func conditionDigest(req *profilesv1.ListRequest) (string, error) {
+	var condition proto.Message
+	switch {
+	case req.HasEventCondition():
+		condition = req.GetEventCondition()
+	case req.HasFunnelCondition():
+		condition = req.GetFunnelCondition()
+	case req.HasPathCondition():
+		condition = req.GetPathCondition()
+	default:
 		return "", nil
 	}
-	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(c)
+	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(condition)
 	if err != nil {
 		return "", err
 	}

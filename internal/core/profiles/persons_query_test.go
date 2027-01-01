@@ -7,9 +7,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/pug-sh/pug/internal/core/insights"
 	"github.com/pug-sh/pug/internal/core/profiles"
 )
 
@@ -81,6 +83,77 @@ func TestPersonReadsComputeAnonymousPeopleOnce(t *testing.T) {
 				"distinct_id_activity_states": 2,
 				"profiles":                    5,
 				"profile_aliases":             3,
+			},
+		},
+		{
+			name: "List by funnel",
+			read: func(s *profiles.Service) error {
+				people, err := insights.NewExecutor(&recordingConn{}).FunnelPeople("p_scans", funnelOf("page_view", "purchase"), insights.FunnelAt{}, time.Now())
+				if err != nil {
+					return err
+				}
+				_, err = s.List(context.Background(), profiles.ListParams{ProjectID: "p_scans", PageSize: 50, Insight: people})
+				return err
+			},
+			want: map[string]int{
+				"events": 1,
+				// As in a list by event.
+				"distinct_id_activity_states": 2,
+				"profiles":                    5,
+				"profile_aliases":             3,
+			},
+		},
+		{
+			name: "List by path",
+			read: func(s *profiles.Service) error {
+				people, err := insights.NewExecutor(&recordingConn{}).PathPeople("p_scans", pathAfter("sign_up"), insights.PathAt{}, time.Now())
+				if err != nil {
+					return err
+				}
+				_, err = s.List(context.Background(), profiles.ListParams{ProjectID: "p_scans", PageSize: 50, Insight: people})
+				return err
+			},
+			want: map[string]int{
+				// The event that a path starts at, and what comes after it.
+				"events": 2,
+				// As in List, and the identity union again for each of these.
+				"distinct_id_activity_states": 2,
+				"profiles":                    6,
+				"profile_aliases":             4,
+			},
+		},
+		{
+			name: "CountInsight by funnel",
+			read: func(s *profiles.Service) error {
+				people, err := insights.NewExecutor(&recordingConn{}).FunnelPeople("p_scans", funnelOf("page_view", "purchase"), insights.FunnelAt{}, time.Now())
+				if err != nil {
+					return err
+				}
+				_, err = s.CountInsight(context.Background(), "p_scans", people, false)
+				return err
+			},
+			want: map[string]int{
+				"events":                      1,
+				"distinct_id_activity_states": 2,
+				"profiles":                    5,
+				"profile_aliases":             3,
+			},
+		},
+		{
+			name: "CountInsight by path",
+			read: func(s *profiles.Service) error {
+				people, err := insights.NewExecutor(&recordingConn{}).PathPeople("p_scans", pathAfter("sign_up"), insights.PathAt{}, time.Now())
+				if err != nil {
+					return err
+				}
+				_, err = s.CountInsight(context.Background(), "p_scans", people, false)
+				return err
+			},
+			want: map[string]int{
+				"events":                      2,
+				"distinct_id_activity_states": 2,
+				"profiles":                    6,
+				"profile_aliases":             4,
 			},
 		},
 		{

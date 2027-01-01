@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -96,8 +97,10 @@ var curatedToolNames = []string{
 	"check_tracking_health",
 	"create_annotation",
 	"create_goal",
+	"create_saved_event",
 	"delete_annotation",
 	"delete_goal",
+	"delete_saved_event",
 	"explain_change",
 	"explore_events",
 	"get_activity_feed",
@@ -107,6 +110,7 @@ var curatedToolNames = []string{
 	"get_dashboard",
 	"get_deletion_request",
 	"get_insights_filter_schema",
+	"get_insights_guide",
 	"get_insights_property_values",
 	"get_profile",
 	"get_profile_by_external_id",
@@ -118,21 +122,24 @@ var curatedToolNames = []string{
 	"list_goals",
 	"list_ideas",
 	"list_projects",
+	"list_saved_events",
 	"preview_goal",
+	"preview_saved_event",
 	"query_insights",
 	"suggest_goals",
 	"summarize_week",
 	"update_annotation",
 	"update_email_subscription",
 	"update_goal",
+	"update_saved_event",
 	"upsert_dashboard",
 }
 
 // writingTools are the tools that change data, pinned as a literal for the same
 // reason. Every other tool must be read-only.
 var writingTools = []string{
-	"create_annotation", "create_goal", "delete_annotation", "delete_goal", "update_annotation", "update_email_subscription", "update_goal",
-	"upsert_dashboard",
+	"create_annotation", "create_goal", "create_saved_event", "delete_annotation", "delete_goal", "delete_saved_event", "update_annotation",
+	"update_email_subscription", "update_goal", "update_saved_event", "upsert_dashboard",
 }
 
 // maxGuidance is where clients cut a tool's description, and the server's instructions, without saying so.
@@ -598,6 +605,11 @@ func TestE2E_InputSchemasRequireValidatedFields(t *testing.T) {
 	tile := read(read(input("upsert_dashboard").Properties["tiles"]).Items)
 	if spec := read(tile.Properties["spec"]).Required; !slices.Contains(spec, "insight_type") {
 		t.Errorf("upsert_dashboard tiles[].spec requires %v, want insight_type among them", spec)
+	}
+	// Only the server sets one_of, and a call that does is refused.
+	event := read(read(read(query["spec"]).Properties["events"]).Items).Properties
+	if event["event"] == nil || event["one_of"] != nil {
+		t.Errorf("query_insights takes %v in an event, want event among them and not one_of", slices.Sorted(maps.Keys(event)))
 	}
 }
 
@@ -1350,7 +1362,7 @@ func TestE2E_CheckTrackingHealth(t *testing.T) {
 	for _, c := range got.Checks {
 		said = append(said, strings.TrimPrefix(c.Kind, "TRACKING_CHECK_KIND_")+" "+strings.TrimPrefix(c.State, "TRACKING_CHECK_STATE_"))
 	}
-	if want := []string{"OLD_BROWSER_SDK OK", "EMAIL_ADDRESSES OK", "CLOCKS_AHEAD OK", "BEFORE_PROJECT OK", "STOPPED_EVENTS INFO", "NONSTANDARD_NAMES INFO"}; !slices.Equal(said, want) {
+	if want := []string{"OLD_BROWSER_SDK OK", "EMAIL_ADDRESSES OK", "CLOCKS_AHEAD OK", "BEFORE_PROJECT OK", "STOPPED_EVENTS INFO", "NONSTANDARD_NAMES INFO", "REPEATED_PAGE_VIEWS OK"}; !slices.Equal(said, want) {
 		t.Fatalf("checks = %q, want %q", said, want)
 	}
 	last := noon.AddDate(0, 0, -10).Format(time.RFC3339)

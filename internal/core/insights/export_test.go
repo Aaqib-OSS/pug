@@ -51,7 +51,7 @@ func route(req *insightsv1.QueryRequest, now time.Time, choice rollupChoice) (st
 	case insightsv1.InsightType_INSIGHT_TYPE_UNSPECIFIED, insightsv1.InsightType_INSIGHT_TYPE_FUNNEL,
 		insightsv1.InsightType_INSIGHT_TYPE_RETENTION, insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW,
 		insightsv1.InsightType_INSIGHT_TYPE_SESSION_STATS, insightsv1.InsightType_INSIGHT_TYPE_USUAL_RANGE,
-		insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN:
+		insightsv1.InsightType_INSIGHT_TYPE_HOW_OFTEN, insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST:
 	}
 	return "", false, fmt.Errorf("no router for %s", req.GetSpec().GetInsightType())
 }
@@ -65,11 +65,6 @@ var RetentionTotalsQuery, RetentionSpendQuery = retentionTotalsQuery, retentionS
 
 // HowOftenQuery is the statement behind a how often report, and DrawnRanges writes its ranges as text.
 var HowOftenQuery, DrawnRanges = howOftenQuery, drawn
-
-// WindowCountsSQL is the statement CountWindows runs to count req's event in each of windows.
-func WindowCountsSQL(e *Executor, projectID string, req *insightsv1.QueryRequest, windows []TimeWindow, now time.Time) (string, []any, error) {
-	return e.windowCountsQuery(projectID, req, nil, windows, now)
-}
 
 // SetMaxRawRows holds one test's counts to n rows read from events.
 func SetMaxRawRows(t *testing.T, n int) {

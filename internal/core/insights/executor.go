@@ -43,6 +43,7 @@ type FunnelRow struct {
 	StepIndex  int64
 	EventKind  string
 	Breakdowns []string
+	Before     bool // of those who never got to breakdown_step, so Breakdowns has no values
 	Value      float64
 	Timing     *StepTiming
 }
@@ -56,16 +57,6 @@ type StepTiming struct {
 	P95           time.Duration
 	Distribution  []int64
 	SampleSeconds []float64
-}
-
-// UserFlowRow is a single step-scoped source-to-target edge aggregate from
-// QueryUserFlow. Step is the 0-based depth of Source (the Sankey column); the
-// edge connects depth Step to Step+1, so Target lives at depth Step+1.
-type UserFlowRow struct {
-	Step   int32
-	Source string
-	Target string
-	Value  int64
 }
 
 // RetentionRow is a single retention aggregate for one cohort bucket, time bucket, and breakdown combination.
@@ -319,6 +310,9 @@ func (e *Executor) QueryFunnel(ctx context.Context, projectID string, q FunnelQu
 			dest = append(dest, &row.Breakdowns[i])
 		}
 		dest = append(dest, &row.Value)
+		if q.before {
+			dest = append(dest, &row.Before)
+		}
 		if err := rows.Scan(dest...); err != nil {
 			return err
 		}
@@ -329,8 +323,14 @@ func (e *Executor) QueryFunnel(ctx context.Context, projectID string, q FunnelQu
 	}
 	// GroupFunnelSeries adds each row's step to its series in row order: sort by
 	// breakdown, then step, so each series' steps are in order whatever order the
-	// statement returns its rows in.
+	// statement returns its rows in. Whoever is before breakdown_step comes last.
 	slices.SortFunc(result, func(a, b FunnelRow) int {
+		if a.Before != b.Before {
+			if b.Before {
+				return -1
+			}
+			return 1
+		}
 		for i := range a.Breakdowns {
 			if i >= len(b.Breakdowns) {
 				return 1
@@ -344,29 +344,6 @@ func (e *Executor) QueryFunnel(ctx context.Context, projectID string, q FunnelQu
 		}
 		return cmp.Compare(a.StepIndex, b.StepIndex)
 	})
-	return result, nil
-}
-
-// QueryUserFlow executes a user-flow query and returns rows of (source, target, value).
-func (e *Executor) QueryUserFlow(ctx context.Context, projectID string, q UserFlowQuery) ([]UserFlowRow, error) {
-	var result []UserFlowRow
-	if err := e.ch.eachRow(ctx, "query user flow", projectID, q.SQL(), q.Args(), func(rows driver.Rows) error {
-		var row UserFlowRow
-		// step is emitted as Int32 (toInt32(idx-1)); count() is UInt64 in ClickHouse,
-		// so scan into uint64 then narrow to int64. A session count for a single edge
-		// cannot approach math.MaxInt64, so the conversion never wraps;
-		// UserFlowLink.value is int64 (proto, gte=1) and GroupUserFlowResult drops
-		// value<=0 as a backstop.
-		var value uint64
-		if err := rows.Scan(&row.Step, &row.Source, &row.Target, &value); err != nil {
-			return err
-		}
-		row.Value = int64(value)
-		result = append(result, row)
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("QueryUserFlow: %w", err)
-	}
 	return result, nil
 }
 
@@ -734,13 +711,17 @@ func mergeTrendPoints(dst *trendSeriesEntry, points []*insightsv1.DataPoint) {
 //
 // Validation errors (breakdown/property length mismatch) are logged and recorded against ctx's span.
 func GroupFunnelSeries(ctx context.Context, rows []FunnelRow, properties []string) ([]*insightsv1.FunnelSeries, error) {
+	type seriesKey struct {
+		before     bool
+		breakdowns string
+	}
 	type seriesEntry struct {
 		breakdown map[string]string
 		steps     []*insightsv1.FunnelStep
 	}
 
-	var orderedKeys []string
-	entriesByKey := map[string]*seriesEntry{}
+	var orderedKeys []seriesKey
+	entriesByKey := map[seriesKey]*seriesEntry{}
 
 	for _, r := range rows {
 		if len(r.Breakdowns) != len(properties) {
@@ -749,12 +730,14 @@ func GroupFunnelSeries(ctx context.Context, rows []FunnelRow, properties []strin
 			telemetry.RecordError(ctx, err)
 			return nil, err
 		}
-		key := breakdownKey(r.Breakdowns)
+		key := seriesKey{r.Before, breakdownKey(r.Breakdowns)}
 		if _, ok := entriesByKey[key]; !ok {
 			orderedKeys = append(orderedKeys, key)
 			bd := make(map[string]string, len(properties))
 			for i, prop := range properties {
-				bd[prop] = r.Breakdowns[i]
+				if !r.Before {
+					bd[prop] = r.Breakdowns[i]
+				}
 			}
 			entriesByKey[key] = &seriesEntry{breakdown: bd}
 		}
@@ -791,6 +774,9 @@ func GroupFunnelSeries(ctx context.Context, rows []FunnelRow, properties []strin
 		s := insightsv1.FunnelSeries_builder{Steps: e.steps}.Build()
 		if len(e.breakdown) > 0 {
 			s.SetBreakdown(e.breakdown)
+		}
+		if k.before {
+			s.SetBeforeBreakdownStep(true)
 		}
 		series = append(series, s)
 	}

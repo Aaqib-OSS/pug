@@ -126,6 +126,10 @@ func hideProjectInTx(ctx context.Context, w *dbwrite.Queries, project dbwrite.Pr
 	}); err != nil {
 		return nil, fmt.Errorf("revoke app claims: %w", err)
 	}
+	// The job has Cloudflare delete them, even once the project is erased.
+	if err := w.MarkEdgeNamesByProjectID(ctx, project.ID); err != nil {
+		return nil, fmt.Errorf("mark the names: %w", err)
+	}
 	if err := w.HideProject(ctx, project.ID); err != nil {
 		return nil, fmt.Errorf("hide project: %w", err)
 	}
@@ -342,7 +346,7 @@ func (s *Service) UpdateProjectMeta(ctx context.Context, arg dbwrite.UpdateProje
 		}
 		return dbwrite.Project{}, err
 	}
-	s.invalidateProject(ctx, project)
+	s.Refresh(ctx, project.ID)
 	return project, nil
 }
 
@@ -354,11 +358,12 @@ func (s *Service) UpdateFCMServiceJSON(ctx context.Context, arg dbwrite.UpdateFC
 		}
 		return dbwrite.Project{}, err
 	}
-	s.invalidateProject(ctx, project)
+	s.Refresh(ctx, project.ID)
 	return project, nil
 }
 
-func (s *Service) invalidateProject(ctx context.Context, project dbwrite.Project) {
+// Refresh drops the project's cached rows, for a caller that has changed a column of it.
+func (s *Service) Refresh(ctx context.Context, projectID string) {
 	// Detached here as well as inside invalidateTokens: the token listing is part
 	// of this post-commit work, and on the caller's cancelled context it would
 	// fail, invalidating none of the project's keys.
@@ -369,9 +374,9 @@ func (s *Service) invalidateProject(ctx context.Context, project dbwrite.Project
 	// and the project and its keys are still there to be listed again. What goes
 	// stale here is a cached copy of the project's own metadata, not a credential's
 	// validity. (apiKeyTokens logs + records at source.)
-	tokens, err := s.apiKeyTokens(ctx, project.ID)
+	tokens, err := s.apiKeyTokens(ctx, projectID)
 	if err != nil {
 		return
 	}
-	s.invalidateTokens(ctx, project.ID, tokens...)
+	s.invalidateTokens(ctx, projectID, tokens...)
 }

@@ -1,8 +1,10 @@
 package insights
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -229,13 +231,24 @@ func TestIntegration_AQueryStaysInMemoryToThreeQuartersOfItsLimit(t *testing.T) 
 	}
 }
 
+// spillingConn has each query go to temporary files from its first byte on. A threshold in the query itself wins over the
+// connection's settings, so it is changed there.
+type spillingConn struct{ driver.Conn }
+
+var ownThreshold = regexp.MustCompile(`(max_bytes_before_external_(?:group_by|sort)) = \d+`)
+
+func (c spillingConn) Query(ctx context.Context, sql string, args ...any) (driver.Rows, error) {
+	return c.Conn.Query(ctx, ownThreshold.ReplaceAllString(sql, "$1 = 1"), args...)
+}
+
 // A chart too big for memory goes on in temporary files, and has to come out the same.
 func TestIntegration_SpillingChangesNoAnswer(t *testing.T) {
 	svc, conn := newStoredOnClickHouse(t)
 	ctx := t.Context()
 	var events []testutil.Event
 	for s := range 300 {
-		session, at := uuid.NewString(), storedNow.Add(-time.Duration(s)*time.Hour)
+		// Thirty visits run at once each day, so the events of one lie far apart.
+		session, at := uuid.NewString(), storedNow.Add(-time.Duration(s/30+1)*24*time.Hour+time.Duration(s%30)*time.Second)
 		for step := range 2 + s%4 {
 			e := view(fmt.Sprintf("user-%d", s%40), "IN", session, at.Add(time.Duration(step)*time.Minute))
 			e.Kind = []string{"view", "cart", "view", "buy"}[(s+step)%4]
@@ -244,11 +257,21 @@ func TestIntegration_SpillingChangesNoAnswer(t *testing.T) {
 	}
 	testutil.InsertEvents(ctx, t, conn.Conn, events...)
 
-	for _, typ := range []insightsv1.InsightType{insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW, insightsv1.InsightType_INSIGHT_TYPE_SESSION_STATS} {
-		t.Run(typ.String(), func(t *testing.T) {
+	event := func(kind string) *commonv1.EventFilter {
+		return commonv1.EventFilter_builder{Kind: proto.String(kind)}.Build()
+	}
+	for name, spec := range map[string]*insightsv1.InsightQuerySpec{
+		"session stats": everyInsight()[insightsv1.InsightType_INSIGHT_TYPE_SESSION_STATS.String()],
+		"a user flow":   everyInsight()[insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW.String()],
+		"paths between two events": insightsv1.InsightQuerySpec_builder{
+			InsightType: insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW.Enum(),
+			UserFlow:    insightsv1.UserFlowQuery_builder{After: event("view"), Before: event("buy")}.Build(),
+		}.Build(),
+	} {
+		t.Run(name, func(t *testing.T) {
 			ask := func(e *Executor) *insightsv1.QueryResponse {
 				t.Helper()
-				resp, err := ExecuteQuery(ctx, e, "proj", askAt(storedNow, everyInsight()[typ.String()]), storedNow)
+				resp, err := ExecuteQuery(ctx, e, "proj", askAt(storedNow, spec), storedNow)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -256,11 +279,12 @@ func TestIntegration_SpillingChangesNoAnswer(t *testing.T) {
 			}
 			mark := uuid.NewString()
 			inMemory := ask(svc.executor)
-			spilled := ask(marked(svc.executor, mark).with(clickhouse.Settings{
+			spilled := ask(marked(NewExecutor(spillingConn{conn}), mark).with(clickhouse.Settings{
 				"max_bytes_before_external_group_by": 1, "max_bytes_before_external_sort": 1,
 				// So few rows would stay in memory all the same.
 				"group_by_two_level_threshold": 1, "min_external_sort_block_bytes": 0,
-				"enable_reads_from_query_cache": 0,
+				// Each block of rows goes into files of its own, so a visit is in several.
+				"max_block_size": 20, "enable_reads_from_query_cache": 0,
 			}))
 			if !proto.Equal(spilled, inMemory) || proto.Size(inMemory) < 100 {
 				t.Errorf("spilled   = %v\nin memory = %v", spilled, inMemory)
@@ -275,6 +299,65 @@ func TestIntegration_SpillingChangesNoAnswer(t *testing.T) {
 			}
 			if files == 0 {
 				t.Error("nothing went to temporary files, so this compared a query with itself")
+			}
+		})
+	}
+}
+
+// What stands inside if, multiIf, AND or OR is worked out again for each place that uses it, unless the query turns that
+// off. The stages of the paths use each other many times, so one of these around them multiplies what they take.
+func TestIntegration_PathsAreWorkedOutOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	conn, ctx := testutil.SetupClickHouse(t).Conn, t.Context()
+	var events []testutil.Event
+	for person := range 40 {
+		session, at := uuid.NewString(), storedNow.Add(-time.Duration(person+1)*time.Hour)
+		for step, kind := range []string{"view", "help", "cart", "help", "buy", "view"} {
+			e := view(fmt.Sprintf("user-%d", person), "IN", session, at.Add(time.Duration(step)*time.Minute))
+			e.Kind = kind
+			events = append(events, e)
+		}
+	}
+	testutil.InsertEvents(ctx, t, conn, events...)
+
+	event := func(kind string) *commonv1.EventFilter {
+		return commonv1.EventFilter_builder{Kind: proto.String(kind)}.Build()
+	}
+	for name, flow := range map[string]*insightsv1.UserFlowQuery{
+		"from the start": insightsv1.UserFlowQuery_builder{}.Build(),
+		"after":          insightsv1.UserFlowQuery_builder{After: event("view")}.Build(),
+		"before":         insightsv1.UserFlowQuery_builder{Before: event("buy")}.Build(),
+		"between":        insightsv1.UserFlowQuery_builder{After: event("view"), Before: event("buy")}.Build(),
+		"never arrived":  insightsv1.UserFlowQuery_builder{After: event("buy"), Before: event("cart"), DidNotArrive: proto.Bool(true)}.Build(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			// How many functions ClickHouse ran for an answer. A query's own settings win over these.
+			functions := func(settings clickhouse.Settings) (ran uint64) {
+				t.Helper()
+				mark := uuid.NewString()
+				settings["max_threads"], settings["enable_reads_from_query_cache"] = 1, 0
+				spec := insightsv1.InsightQuerySpec_builder{InsightType: insightsv1.InsightType_INSIGHT_TYPE_USER_FLOW.Enum(), UserFlow: flow}.Build()
+				resp, err := ExecuteQuery(ctx, marked(NewExecutor(conn), mark).with(settings), "proj", askAt(storedNow, spec), storedNow)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(resp.GetUserFlow().GetLinks()) == 0 {
+					t.Fatal("the answer has no paths, so this test shows nothing")
+				}
+				if err := conn.Exec(ctx, "SYSTEM FLUSH LOGS"); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.QueryRow(ctx, `SELECT sum(ProfileEvents['FunctionExecute'])
+					FROM system.query_log WHERE type = 'QueryFinish' AND log_comment = ?`, mark).Scan(&ran); err != nil {
+					t.Fatal(err)
+				}
+				return ran
+			}
+			once := functions(clickhouse.Settings{"short_circuit_function_evaluation": "disable"})
+			if got := functions(clickhouse.Settings{}); got > once*5/4 {
+				t.Errorf("it ran %d functions, and %d with every branch worked out once", got, once)
 			}
 		})
 	}

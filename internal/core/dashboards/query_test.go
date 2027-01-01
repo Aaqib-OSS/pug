@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"buf.build/go/protovalidate"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/redis/go-redis/v9"
 
@@ -100,43 +101,45 @@ func (c *recordingConn) Query(_ context.Context, sql string, args ...any) (drive
 	return &scalarRows{value: 1}, nil
 }
 
+// userFlowConn answers a flow's two queries: how many went from which step to which, by number, and what the steps with
+// these numbers are called.
 type userFlowConn struct {
 	driver.Conn
-	rows [][4]any // step, source, target, value
+	moves [][]any // column, from, to, sessions
+	names [][]any // number, name
 }
 
-func (c userFlowConn) Query(_ context.Context, _ string, _ ...any) (driver.Rows, error) {
-	return &userFlowRows{rows: c.rows}, nil
-}
-
-type userFlowRows struct {
-	driver.Rows
-	rows [][4]any
-	idx  int
-}
-
-func (r *userFlowRows) Next() bool {
-	return r.idx < len(r.rows)
-}
-
-func (r *userFlowRows) Scan(dest ...any) error {
-	if len(dest) != 4 {
-		return errors.New("userFlowRows: expected 4 scan destinations")
+func (c userFlowConn) Query(_ context.Context, sql string, _ ...any) (driver.Rows, error) {
+	if strings.Contains(sql, "WITH walks") {
+		return &anyRows{rows: c.moves}, nil
 	}
-	row := r.rows[r.idx]
-	r.idx++
-	// QueryUserFlow scans step (Int32), source, target, then the count into a
-	// uint64 (ClickHouse count() is UInt64) before narrowing to int64; the
-	// mock must match those destination types positionally.
-	*dest[0].(*int32) = row[0].(int32)
-	*dest[1].(*string) = row[1].(string)
-	*dest[2].(*string) = row[2].(string)
-	*dest[3].(*uint64) = uint64(row[3].(int64))
+	return &anyRows{rows: c.names}, nil
+}
+
+// anyRows has rows of values of the very types they are scanned into.
+type anyRows struct {
+	driver.Rows
+	rows [][]any
+	row  []any
+}
+
+func (r *anyRows) Next() bool {
+	if len(r.rows) == 0 {
+		return false
+	}
+	r.row, r.rows = r.rows[0], r.rows[1:]
+	return true
+}
+
+func (r *anyRows) Scan(dest ...any) error {
+	for i := range dest {
+		reflect.ValueOf(dest[i]).Elem().Set(reflect.ValueOf(r.row[i]))
+	}
 	return nil
 }
 
-func (r *userFlowRows) Err() error   { return nil }
-func (r *userFlowRows) Close() error { return nil }
+func (r *anyRows) Err() error   { return nil }
+func (r *anyRows) Close() error { return nil }
 
 func TestDashboardDefaultTimeRangePresetFromDB(t *testing.T) {
 	ctx := context.Background()
@@ -341,6 +344,31 @@ func TestResolveEffectiveWindow_UnknownDefaultsNormalize(t *testing.T) {
 	wantFrom := startOfDayIn(now.AddDate(0, 0, -29), time.UTC) // LAST_30_DAYS fallback = today + 29 prior days
 	if !tr.GetFrom().AsTime().Equal(wantFrom) {
 		t.Fatalf("from = %v, want %v (LAST_30_DAYS)", tr.GetFrom().AsTime(), wantFrom)
+	}
+}
+
+// New and lost has a bar for each day at least, so on a dashboard by the hour it is asked by day.
+func TestTileQuery_NewAndLostByTheHour(t *testing.T) {
+	const minute, hour, day = insightsv1.Granularity_GRANULARITY_MINUTE, insightsv1.Granularity_GRANULARITY_HOUR, insightsv1.Granularity_GRANULARITY_DAY
+	const week, month = insightsv1.Granularity_GRANULARITY_WEEK, insightsv1.Granularity_GRANULARITY_MONTH
+	now := time.Date(2026, 5, 24, 12, 0, 0, 0, time.UTC)
+	window := commonv1.TimeRange_builder{From: timestamppb.New(now.Add(-time.Hour)), To: timestamppb.New(now)}.Build()
+	spec := insightsv1.InsightQuerySpec_builder{
+		InsightType: insightsv1.InsightType_INSIGHT_TYPE_NEW_AND_LOST.Enum(),
+		Events:      []*insightsv1.EventQuery{insightsv1.EventQuery_builder{Event: commonv1.EventFilter_builder{Kind: proto.String("signup")}.Build()}.Build()},
+	}.Build()
+	for board, want := range map[insightsv1.Granularity]insightsv1.Granularity{minute: day, hour: day, day: day, week: week, month: month} {
+		req := TileQuery(spec, window, board, "UTC")
+		if got := req.GetGranularity(); got != want {
+			t.Errorf("on a dashboard by %s it is asked by %s, want %s", board, got, want)
+		}
+		if err := protovalidate.Validate(req); err != nil {
+			t.Errorf("on a dashboard by %s: %v", board, err)
+		}
+	}
+	spec.SetInsightType(insightsv1.InsightType_INSIGHT_TYPE_TRENDS)
+	if got := TileQuery(spec, window, hour, "UTC").GetGranularity(); got != hour {
+		t.Errorf("a trends chart on a dashboard by the hour is asked by %s", got)
 	}
 }
 
@@ -913,10 +941,15 @@ func TestRenderDashboard_UserFlowTile(t *testing.T) {
 			{ID: "uf", Kind: int16(TileKindInsight), InsightQuery: queryJSON},
 		},
 	}
-	insights := insightsOver(userFlowConn{rows: [][4]any{
-		{int32(0), "login", "dashboard", int64(2)},
-		{int32(0), "login", "logout", int64(1)},
-	}})
+	const login, dashboardPage, logout, end = uint64(1000), uint64(1001), uint64(1002), uint64(192)
+	insights := insightsOver(userFlowConn{
+		moves: [][]any{
+			{uint32(0), uint64(0), uint64(0), uint64(3)},
+			{uint32(1), login, dashboardPage, uint64(2)}, {uint32(1), login, logout, uint64(1)},
+			{uint32(2), dashboardPage, end, uint64(2)}, {uint32(2), logout, end, uint64(1)},
+		},
+		names: [][]any{{login, "login"}, {dashboardPage, "dashboard"}, {logout, "logout"}},
+	})
 
 	rendered, err := RenderDashboard(context.Background(), insights, dashboard, DashboardQueryOverrides{})
 	if err != nil {
@@ -933,8 +966,8 @@ func TestRenderDashboard_UserFlowTile(t *testing.T) {
 	if result == nil {
 		t.Fatal("expected UserFlow result")
 	}
-	if len(result.GetLinks()) != 2 {
-		t.Fatalf("links = %d, want 2", len(result.GetLinks()))
+	if len(result.GetLinks()) != 2 || result.GetTotal() != 3 || result.GetNodes()[0].GetLabel() != "login" {
+		t.Fatalf("got %v, want two links from login and 3 sessions", result)
 	}
 }
 

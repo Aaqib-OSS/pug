@@ -125,8 +125,10 @@ func filteredEverywhere() *insightsv1.InsightQuerySpec {
 		FilterGroups: []*insightsv1.FilterGroup{insightsv1.FilterGroup_builder{Filters: []*commonv1.PropertyFilter{
 			filter("city", "secret two", "secret three", "secret two"), filter("plan", ""), filter("city"),
 		}}.Build()},
-		Session:        insightsv1.SessionQuery_builder{Scope: scope("a", "secret four")}.Build(),
-		UserFlow:       insightsv1.UserFlowQuery_builder{Scope: scope("b", "secret five")}.Build(),
+		Session: insightsv1.SessionQuery_builder{Scope: scope("a", "secret four")}.Build(),
+		UserFlow: insightsv1.UserFlowQuery_builder{
+			Scope: scope("b", "secret five"), After: scope("f", "secret eight"), Before: scope("g", "secret two"), LeaveOut: []string{"secret nine", "secret four"},
+		}.Build(),
 		TopK:           insightsv1.TopKQuery_builder{Scope: scope("c", "secret six")}.Build(),
 		Map:            insightsv1.MapQuery_builder{Scope: scope("d", "secret seven")}.Build(),
 		RetentionSpend: insightsv1.RetentionSpend_builder{Event: scope("e", "secret one")}.Build(),
@@ -156,9 +158,12 @@ func TestRenderedDashboardToRPC_WithoutWhatAFilterLooksFor(t *testing.T) {
 			}
 			want.GetFilterGroups()[0].GetFilters()[0].SetValues([]string{"2", "3", "2"})
 			want.GetSession().GetScope().GetFilters()[0].SetValue("4")
-			want.GetUserFlow().GetScope().GetFilters()[0].SetValue("5")
-			want.GetTopK().GetScope().GetFilters()[0].SetValue("6")
-			want.GetMap().GetScope().GetFilters()[0].SetValue("7")
+			want.GetUserFlow().SetLeaveOut([]string{"5", "4"})
+			want.GetUserFlow().GetScope().GetFilters()[0].SetValue("6")
+			want.GetUserFlow().GetAfter().GetFilters()[0].SetValue("7")
+			want.GetUserFlow().GetBefore().GetFilters()[0].SetValue("2")
+			want.GetTopK().GetScope().GetFilters()[0].SetValue("8")
+			want.GetMap().GetScope().GetFilters()[0].SetValue("9")
 			want.GetRetentionSpend().GetEvent().GetFilters()[0].SetValue("1")
 			if got := got.GetTile().GetInsight().GetSpec(); !proto.Equal(got, want) {
 				t.Errorf("got  %v\nwant %v", got, want)
@@ -180,6 +185,7 @@ func TestEveryTextOfAQueryIsDecided(t *testing.T) {
 		"shared.insights.v1.Breakdown.property":                  drawn,
 		"shared.insights.v1.InsightQuerySpec.same_properties":    drawn,
 		"shared.insights.v1.UserFlowQuery.node_property":         drawn,
+		"shared.insights.v1.UserFlowQuery.leave_out":             masked, // what was left out isn't on the chart
 		"shared.insights.v1.TopKQuery.property":                  drawn,
 		"shared.insights.v1.TopKQuery.metric_property":           drawn,
 		"shared.insights.v1.MapQuery.metric_property":            drawn,
@@ -302,6 +308,36 @@ func TestRenderedDashboardToRPC_WithoutLinesNobodySees(t *testing.T) {
 			failed := RenderedTile{ErrorMessage: "too slow", ErrorReason: commonerrorsv1.ErrorReason_ERROR_REASON_QUERY_TOO_SLOW}
 			if got := answered(t, spec, failed, false); !proto.Equal(got.GetTile().GetInsight().GetSpec(), wantSpec) {
 				t.Errorf("after a failure its query is %v\nwant                       %v", got.GetTile().GetInsight().GetSpec(), wantSpec)
+			}
+		})
+	}
+}
+
+// A saved event's name is what a customer typed, so the page gets only those of the lines it draws.
+func TestRenderedDashboardToRPC_NamesOnlyTheSavedEventsInView(t *testing.T) {
+	const signedUp, demo = "@d5l0a1b2c3d4e5f6g7h8", "@d5l0a1b2c3d4e5f6g7h9"
+	names := map[string]string{signedUp: "Signed up", demo: "Asked for a demo"}
+	for name, c := range map[string]struct {
+		kinds, formulas []string
+		want            map[string]string
+	}{
+		"both in view":                  {[]string{signedUp, demo}, nil, names},
+		"one is hidden":                 {[]string{signedUp, "-" + demo}, []string{"A"}, map[string]string{signedUp: "Signed up"}},
+		"one is hidden and in view":     {[]string{signedUp, "-" + signedUp, "-" + demo}, []string{"A"}, map[string]string{signedUp: "Signed up"}},
+		"a formula reads the hidden":    {[]string{"-" + signedUp, "-" + demo}, []string{"A / B"}, names},
+		"both hidden behind an event's": {[]string{"visit", "-" + signedUp, "-" + demo}, []string{"A"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec, result := trendOf(c.kinds, c.formulas...)
+			result.SetEventNames(maps.Clone(names))
+			if got := answered(t, spec, RenderedTile{Result: result}, true).GetResult().GetEventNames(); !maps.Equal(got, names) {
+				t.Errorf("signed in: %v, want %v", got, names)
+			}
+			if got := answered(t, spec, RenderedTile{Result: result}, false).GetResult().GetEventNames(); !maps.Equal(got, c.want) {
+				t.Errorf("names = %v, want %v", got, c.want)
+			}
+			if !maps.Equal(result.GetEventNames(), names) {
+				t.Error("it took them from the answer that others read too")
 			}
 		})
 	}

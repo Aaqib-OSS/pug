@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/pug-sh/pug/internal/app/server/rpc"
 	"github.com/pug-sh/pug/internal/apperr"
+	coreinsights "github.com/pug-sh/pug/internal/core/insights"
 	coreprofiles "github.com/pug-sh/pug/internal/core/profiles"
 	"github.com/pug-sh/pug/internal/deps/postgres"
 	"github.com/pug-sh/pug/internal/deps/telemetry"
@@ -23,15 +24,19 @@ import (
 
 type Server struct {
 	profilesv1connect.UnimplementedProfilesServiceHandler
-	service *coreprofiles.Service
+	service  *coreprofiles.Service
+	insights *coreinsights.Service
 }
 
-func NewServer(service *coreprofiles.Service) *Server {
+// NewServer returns the handler over service. A list by funnel or by path asks
+// insights whom the chart counts, and is refused without it.
+func NewServer(service *coreprofiles.Service, insights *coreinsights.Service) *Server {
 	if service == nil {
 		panic("profiles: service is nil")
 	}
 	return &Server{
-		service: service,
+		service:  service,
+		insights: insights,
 	}
 }
 
@@ -249,15 +254,17 @@ func profileListOrder(msg *profilesv1.ListRequest) (coreprofiles.ListOrder, erro
 }
 
 // profileListPropertySource maps a sort property's source onto the reader's.
-// A person carries no event custom properties, so CUSTOM maps to no source,
-// which the reader refuses.
+// A person carries neither an event's custom properties nor a session's pages,
+// so those map to no source, which the reader refuses.
 func profileListPropertySource(source commonv1.PropertySource) coreprofiles.PropertySource {
 	switch source {
 	case commonv1.PropertySource_PROPERTY_SOURCE_PROFILE:
 		return coreprofiles.PropertySourceProfile
 	case commonv1.PropertySource_PROPERTY_SOURCE_AUTO:
 		return coreprofiles.PropertySourceAuto
-	case commonv1.PropertySource_PROPERTY_SOURCE_CUSTOM:
+	case commonv1.PropertySource_PROPERTY_SOURCE_CUSTOM,
+		commonv1.PropertySource_PROPERTY_SOURCE_SESSION_ENTRY,
+		commonv1.PropertySource_PROPERTY_SOURCE_SESSION_EXIT:
 		return ""
 	default:
 		return ""
@@ -278,22 +285,26 @@ func (s *Server) List(
 		return err
 	}
 
-	order, err := profileListOrder(req.Msg)
+	msg, err := s.fillIn(ctx, principal.Project.ID, req.Msg)
+	if err != nil {
+		return rpc.InsightErr(err)
+	}
+	order, err := profileListOrder(msg)
 	if err != nil {
 		return apperr.Invalid(apperr.ReasonInvalidProfileSort, "unsupported sort property")
 	}
-	if err := checkEventListSize(req.Msg); err != nil {
+	if err := checkConditionSize(msg); err != nil {
 		return apperr.Invalid(apperr.ReasonInvalidProfileFilter, err.Error())
 	}
-	event, err := eventDigest(req.Msg.GetEventCondition())
+	condition, err := conditionDigest(msg)
 	if err != nil {
-		slog.ErrorContext(ctx, "failed digesting event condition", slogx.Error(err))
+		slog.ErrorContext(ctx, "failed digesting a list's condition", slogx.Error(err))
 		telemetry.RecordError(ctx, err)
 		return connect.NewError(connect.CodeInternal, errors.New("failed to list profiles"))
 	}
 	var after *coreprofiles.ListKey
 
-	if token := req.Msg.GetPageToken(); token != "" {
+	if token := msg.GetPageToken(); token != "" {
 		cursor, err := decodeProfileListCursor(token)
 		if err != nil {
 			return apperr.Invalid(apperr.ReasonInvalidPageToken, "invalid page token")
@@ -304,20 +315,27 @@ func (s *Server) List(
 			return apperr.Invalid(apperr.ReasonInvalidPageToken,
 				"page token was issued for a different sort; restart from an empty token to change it")
 		}
-		if cursor.Event != event {
+		if cursor.Condition != condition {
 			return apperr.Invalid(apperr.ReasonInvalidPageToken,
-				"page token was issued for a different event_condition; restart from an empty token to change it")
+				"page token was issued for a different event_condition, funnel_condition or path_condition; restart from an empty token to change it")
 		}
 		after = &cursor.Key
 	}
 
-	chFilterCond, err := buildProfileFilterCondition(req.Msg.GetFilterGroups(), req.Msg.GetFilterGroupsOperator())
+	chFilterCond, err := buildProfileFilterCondition(msg.GetFilterGroups(), msg.GetFilterGroupsOperator())
 	if err != nil {
 		return apperr.Invalid(apperr.ReasonInvalidProfileFilter, "invalid filters")
 	}
-	listEvent, err := buildListEvent(req.Msg.GetEventCondition(), principal.Project.ID)
+	listEvent, err := buildListEvent(msg.GetEventCondition(), principal.Project.ID)
 	if err != nil {
 		return apperr.Invalid(apperr.ReasonInvalidProfileFilter, "invalid event_condition")
+	}
+	listInsight, err := s.buildListInsight(msg, principal.Project.ID)
+	if err != nil {
+		if msg.HasPathCondition() {
+			return apperr.Invalid(apperr.ReasonInvalidProfileFilter, "invalid path_condition")
+		}
+		return apperr.Invalid(apperr.ReasonInvalidProfileFilter, "invalid funnel_condition")
 	}
 	if s.service == nil {
 		return connect.NewError(connect.CodeInternal, errors.New("profiles list is unavailable"))
@@ -326,9 +344,9 @@ func (s *Server) List(
 	// A page_size asks for one page: List sends it and ends the stream, so no
 	// query runs for a page nobody reads. Its cap is the proto rule's.
 	size := int32(pageSize)
-	onePage := req.Msg.GetPageSize() > 0
+	onePage := msg.GetPageSize() > 0
 	if onePage {
-		size = req.Msg.GetPageSize()
+		size = msg.GetPageSize()
 	}
 
 	for {
@@ -336,16 +354,17 @@ func (s *Server) List(
 			return rpc.ConnectCtxErr(err)
 		}
 
-		chProfiles, err := s.service.List(ctx, coreprofiles.ListParams{
+		chProfiles, counts, err := s.readPage(ctx, coreprofiles.ListParams{
 			ProjectID:   principal.Project.ID,
 			PageSize:    size + 1,
 			Filter:      chFilterCond,
 			Event:       listEvent,
-			IncludeBots: req.Msg.GetIncludeBots(),
+			Insight:     listInsight,
+			IncludeBots: msg.GetIncludeBots() || chartOf(msg).GetSpec().GetIncludeBots(),
 			Order:       order,
 			After:       after,
 		})
-		if err != nil && listEvent != nil {
+		if err != nil && (listEvent != nil || listInsight != nil) {
 			// The service or its reader logged it.
 			return rpc.InsightErr(err)
 		}
@@ -372,7 +391,8 @@ func (s *Server) List(
 		if err != nil {
 			return err
 		}
-		if page.isEmpty() {
+		// An insight's counts are sent even when there is nobody to list.
+		if page.isEmpty() && counts == nil {
 			break
 		}
 		last := page.last
@@ -380,7 +400,7 @@ func (s *Server) List(
 
 		nextPageToken := ""
 		if page.hasNextPage {
-			nextPageToken, err = profileListCursor{Order: order, Event: event, Key: last}.encode()
+			nextPageToken, err = profileListCursor{Order: order, Condition: condition, Key: last}.encode()
 			if err != nil {
 				slog.ErrorContext(ctx, "failed encoding page token", slogx.Error(err))
 				telemetry.RecordError(ctx, err)
@@ -388,9 +408,8 @@ func (s *Server) List(
 			}
 		}
 
-		listResp := profilesv1.ListResponse_builder{
-			Profiles: page.profiles,
-		}.Build()
+		listResp := profilesv1.ListResponse_builder{Profiles: page.profiles}.Build()
+		setCounts(listResp, msg, counts)
 		if nextPageToken != "" {
 			listResp.SetNextPageToken(nextPageToken)
 		}
@@ -445,6 +464,13 @@ func buildProfilePage(ctx context.Context, profiles []coreprofiles.ListedProfile
 			pbProfile.SetEventSummary(profilesv1.ProfileEventSummary_builder{
 				Count: proto.Int64(p.Event.Count),
 				Value: p.Event.Value,
+			}.Build())
+		}
+		// A funnel that counts people has no values.
+		if p.Funnel != nil && len(p.Funnel.Values) > 0 {
+			pbProfile.SetFunnelSummary(profilesv1.ProfileFunnelSummary_builder{
+				Count:  proto.Int64(p.Funnel.Count),
+				Values: p.Funnel.Values,
 			}.Build())
 		}
 		out = append(out, pbProfile)
